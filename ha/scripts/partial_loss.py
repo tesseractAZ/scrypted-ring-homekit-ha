@@ -10,8 +10,9 @@ favourable reference (33.7 %, lb 0.30, over 09-15..09-28): the same camera
 losing everything from 09-01 or 09-14 is never flagged before it goes stale
 (best p x m 4e-6, at lb 0.23).
 
-THE STATISTIC. Cluster every camera's motion ON rows with corroborate()'s
-linkage. For a target T and a partner P:
+THE STATISTIC. Cluster every camera's motion onsets (recorder ON rows less
+the retained-MQTT replays cam_motion.py drops; see its RETAINED-STATE
+REPLAY) with corroborate()'s linkage. For a target T and a partner P:
     baseline  n_B = P's clusters in the baseline window, k_B = those also
               containing T; lb = Wilson 95 % lower bound of k_B / n_B
     recent    n_R = P's clusters in the last RECENT_H hours, k_R = those with T
@@ -23,17 +24,26 @@ A poll HITS for T when some TESTED partner has tail * m < ALPHA (m = eligible
 partners, Bonferroni), k_R/n_R <= EFFECT * lb and, when the last NEAR_D days of
 the baseline hold >= MIN_NEAR partner clusters, k_R/n_R <= EFFECT_NEAR x that
 rate; T's own cluster rate (recent / baseline, per usable hour) is <= OWN_DROP;
-and no other tested partner VETOES. Veto (likelihood form): a partner with
-n_R >= VETO_MIN_N whose co-fires would be improbable if T really were down to
+and no other tested partner VETOES. Veto (likelihood form): a tested partner
+(so n_R >= MIN_RECENT; the VETO_MIN_N = 3 floor never binds below that) whose
+co-fires would be improbable if T really were down to
 EFFECT * lb - P(X >= k_R | n_R, EFFECT*lb) < VETO_ALPHA - contradicts the
-conviction however few clusters it has. The earlier power-floor veto
+conviction with as few as MIN_RECENT clusters. The earlier power-floor veto
 (n_R * lb >= 5) let a partner firing on junk convict healthy cameras in the
 low-traffic south group: Poisson junk injected into the real history at
 1.0-2.5x a partner's cluster rate latched a flag in 21 of 288 runs, every one
 below the old 3x chatty bar (e.g. a 2-partner camera on 5/21 vs 101/106 while
 its other partner saw it 5/5 - 5 x 0.89 = 4.45 < 5, so no veto). The
 likelihood veto plus CHATTY_X = 2 took that to 0 of 288 with the replay and
-the injection grid unchanged.
+the injection grid unchanged. Rebuilt 2026-12-01 over later history (6 junk
+sources x 6 rates x 8 starts, 10-27..11-29, 5 days each) and run with five
+junk draws, the grid latched 3-6 of 288 per junk draw, every one on a
+2-partner camera of the low-traffic group in a quiet spell of its own (own
+rate 0.42-0.61 of its reference): junk on either partner convicted it at
+1.6-2.0x that partner's usual cluster rate, while the other partner did not
+veto: it saw the camera in 3 of its 3 recent clusters, too few to be tested
+(n_R < MIN_RECENT), or was tested at 3 of 6 or 4 of 7, where
+P(X >= k_R | n_R, EFFECT*lb) was 0.11-0.27, far above VETO_ALPHA.
 
 ELIGIBLE: n_B >= MIN_PRE, k_B >= MIN_HITS, lb >= MIN_RATE (corroborate()'s
 floors, PASSED IN by the caller - never restated here). TESTED: also
@@ -60,7 +70,20 @@ the start of the recent window that convicted it) is excluded from its
 baseline, so the reference stays what it was at entry. Only the OPEN flag is
 excluded: replayed over the recorder, keeping closed spans out as well pulled
 a camera's later baselines back into the pre-08-06 activity regime (its only
-data left) and raised a new 23-day flag in a healthy period. The flag clears
+data left) and raised a new 23-day flag in a healthy period. The cost of
+keeping closed spans IN: a return of the same loss is judged against a
+reference still diluted by the earlier one, so it can page later, and how
+much later is a step in how many days of the earlier loss are left, not a
+proportion. Measured 2026-11-25..29: with ~11 of the 27 reference days inside
+a loss whose flag had cleared on 11-13, lb was 0.2005 (0.371 over the healthy
+fortnight before) and the flag came 94.7 h after the last onset; with that
+flag's span kept out of the camera's reference it came at 41.7 h (lb 0.40).
+Replayed with the reference starting later, so that 10, 9, 5 or 0 of those
+days were left in it, the flag came at 49.7, 46.2, 44.7 or 41.7 h. The step
+is where the lower lb lifts the partner clusters a 48 h window needs above
+what the busiest partners log: one co-fire a day stayed in the window, and at
+lb 0.2005 and m = 2 a window convicts 0, 1 or 2 co-fires only with >= 65, 79
+or 90 partner clusters; the two busiest logged 57-82 per 48 h. The flag clears
 ONLY when the entry partner (judged against its own frozen entry bound;
 another tested partner against ITS own bound when the entry partner cannot
 re-test) shows k_R/n_R >= RECOVERED_RATIO x lb AND that many co-fires would be
@@ -119,7 +142,8 @@ MIN_RECENT = 5            # partner clusters in the recent window
 CHATTY_X = 2.0            # partner recent clusters/h vs baseline clusters/h
 ALPHA = 1e-6              # per camera-poll, after x m
 EFFECT = 0.33             # recent rate <= this fraction of lb
-VETO_MIN_N = 3            # a vetoing partner needs this many recent clusters...
+VETO_MIN_N = 3            # a vetoing partner needs this many recent clusters (moot: a
+                          # vetoing partner is TESTED, so n_R >= MIN_RECENT already)...
 VETO_ALPHA = 0.01         # ...and P(its co-fires | T at EFFECT*lb) below this
 ENTER_SPAN_S = 1800.0     # hits must have run this long
 EXIT_SPAN_S = 6 * 3600.0  # recovery evidence must have held this long
@@ -318,8 +342,9 @@ def evaluate(events, now, state=None, cams=None, stale_now=None, gaps=(), shared
              p=None):
     """One poll of the partial-loss detector.
 
-    events     [(ts, cam)] motion ON rows covering at least lookback_s() before
-               now (extra rows are ignored)
+    events     [(ts, cam)] motion onsets (cam_motion.py's motion_onsets(): ON
+               rows less retained-MQTT replays) covering at least
+               lookback_s() before now (extra rows are ignored)
     now        poll time (epoch s)
     state      the dict this function returned on the previous poll, or None
     cams       camera stems to judge (default: every camera seen in events)

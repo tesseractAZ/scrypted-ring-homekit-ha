@@ -33,6 +33,9 @@ command_line:
 # signal that might have caught it (cam_flap's probe_shortfall) was calibrated
 # for a single prober, so cam_vision stopping merely halved the probe stream to
 # a level still above the bar. This binary_sensor is the dead-man's input.
+# State only (2026-12-01): its copies of the sensor's `summary` and `blind` wrote
+# a recorder row whenever the summary text changed (about 67 a day) and nothing
+# read them; camera_vision_monitor_down reads both from the sensor itself.
 template:
   - binary_sensor:
       - name: Camera vision monitor problem
@@ -42,6 +45,3 @@ template:
           {{ states('sensor.camera_visual_activity') in ['unknown','unavailable','-1']
              or state_attr('sensor.camera_visual_activity','error') is not none
              or (state_attr('sensor.camera_visual_activity','blind_count') | int(0)) > 0 }}
-        attributes:
-          summary: "{{ state_attr('sensor.camera_visual_activity','summary') }}"
-          blind: "{{ state_attr('sensor.camera_visual_activity','blind') }}"
