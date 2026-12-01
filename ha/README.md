@@ -84,10 +84,13 @@ before deploying (grep for `<` to find them).
    9-hour bar. One gate is subtler than it looks: `camera_motion_dead_alert`
    watches the proven-broken set with a state trigger on the motion sensor's
    `corroboration` attribute, and a condition lets a `proven` run continue only
-   for a camera that was not proven at the previous reading. A proof that
-   already stands when the automation attaches is never new to that condition -
-   in effect the same edge-only trap `numeric_state` has here - so the
-   automation also pushes on BOOT whenever a camera is already proven broken.
+   for a camera that was not proven at the previous reading. After a gap (a
+   reload, a timeout or a monitor error before the reading) it takes the camera
+   from the reading's `proven_added` instead: one not proven at the previous
+   poll that wrote `cam_motion.py`'s state file. A proof that already stands
+   when the automation attaches is never new to that condition - in effect the
+   same edge-only trap `numeric_state` has here - so the automation also pushes
+   on BOOT whenever a camera is already proven broken.
    Without that clause a proof raised before the
    automation loaded would never page, and since the cards are in-memory, the
    restart that wiped the card would be the very event guaranteeing the silence.
@@ -130,8 +133,18 @@ before deploying (grep for `<` to find them).
    changed package (a new sensor or new `json_attributes`) applies with
    `command_line.reload`; reload it BEFORE `template.reload`, so the template
    sensors (including the two delayed dead-man binaries) first render against
-   the new attributes, and check every camera `binary_sensor` is off just
-   before `template.reload` (an `on` one re-fires its onset automation).
+   the new attributes, and check just before `template.reload` that the five
+   binaries whose onset trigger has no `not_from: unavailable` are off:
+   `binary_sensor.camera_monitor_stalled`,
+   `binary_sensor.camera_vision_monitor_problem`,
+   `binary_sensor.cameras_flapping`, `binary_sensor.camera_motion_stale` and
+   `binary_sensor.camera_log_archive_events`. The reload writes each template
+   entity `unavailable` and then its state again, so an `on` one re-fires its
+   onset automation. The other three template binaries with an onset
+   automation (`binary_sensor.camera_log_archive_down`,
+   `binary_sensor.camera_motion_fleet_drop` and
+   `binary_sensor.camera_motion_partial_loss_test_down`) have that guard and do
+   not re-fire.
    `cam_logarchive.yaml` also defines `input_button.camera_log_archive_acknowledge`,
    which needs `input_button.reload` (or the full restart).
 5. **Create the automations** — for each JSON file:
@@ -169,10 +182,16 @@ before deploying (grep for `<` to find them).
   blips self-heal in under ~22 min and paging on them is pure noise;
   fleet-stale 5 min (fastest, with fleet-miss) — five or more of the nine
   cameras (`FLEET_STALE_MIN`) returning a frame byte-identical to their own
-  previous probe in one cycle means a fleet-level snapshot-pipeline wedge; and
-  fleet-miss 5 min — five or more of the nine probes failing the same cycle
-  (`FLEET_MISS_MIN`), which is the
+  previous probe in one cycle, held 5 min, means a fleet-level
+  snapshot-pipeline wedge; and fleet-miss 5 min — five or more of the nine
+  probes failing the same cycle (`FLEET_MISS_MIN`), which is the
   snapshot path being down rather than any camera being down.
+  A single fleet-stale cycle happens about daily (9 in 9.6 days,
+  2026-11-21..12-01, none longer than one probe): either Scrypted's 10 s
+  snapshot timeout serving its cache to every camera (summary:
+  `snapshot timeouts, served cache`, median latency 9 s or more) or fast
+  repeated frames (`fast identical frames`). The 5-min hold, not the single
+  reading, marks the wedge; shortening it would page about daily.
   Re-asserts hourly while the problem binary has been on 30+ min (the longest
   tier's window, so a fault one tier absorbs never reaches it; faults in
   different tiers that run back to back, none outlasting its own hold, can keep
@@ -211,6 +230,19 @@ before deploying (grep for `<` to find them).
   actually active 81% of the time. 35 min also clears the freeze detector's own
   10-min re-arm window (`FREEZE_PROBES × scan_interval`), so "recovered" can no
   longer be asserted from an interval the detector is blind in.
+  The raise side has the matching gap: a streak that restarts mid-fault must
+  reach `FREEZE_PROBES` again, and if the camera leaves the degraded tier
+  meanwhile the 30-min hold restarts. On 2026-11-28 a probe that hit Scrypted's
+  10 s snapshot timeout returned a different cached frame mid-stall; the streak
+  restarted, the next three probes scored ok, and the page came 50 min after
+  the first stale frame instead of 40. A probe slower than `SLOW_SECS` that
+  changes the frame while a streak is running now continues the streak: at most
+  `FREEZE_CARRY_MAX` = 2 times per streak, never on two changes in a row, and
+  not once the camera has been reported down (`DOWN_AFTER` misses) since its
+  last good probe. So a camera that re-frames slowly is reported slow, not
+  stale; one that shows a new frame at least once every `FREEZE_PROBES` probes
+  cannot hold the frozen tier for 30 min on carries alone; and the first new
+  frame after an outage is not counted as a cached one.
 - `camera_health_monitor_down` / `_recovered` — dead-man for the watchdog
   ITSELF. The alert's template triggers read `state_attr(...)|int(0)` (down,
   degraded) or `state_attr(...) == true` (fleet-stale, fleet-miss), so a dead
@@ -724,27 +756,54 @@ only if an outage ever shows up here first.
   previous poll that wrote its state file) and the boot push also fires when it is
   non-empty ("HA restarted. New: X.").
   The push opens with what caused it. `New: <cameras>.` names the cameras that a
-  stale-set change added. It is the same set difference the push gate computes from
-  the trigger's old and new stale lists. When that change fires as the motion
+  stale-set change added. On a normal reading it is the set difference of the
+  trigger's old and new stale lists. When that change fires as the motion
   monitor recovers from a gap (the previous reading was unavailable, unknown,
   missing its stale list or carrying an error: a command_line reload, a timeout or
-  a script error), the push opens with `Motion monitor back after a gap - stale:
-  <cameras>.` instead, because the gate then counts every camera still stale as
-  added. `HA restarted.` marks the boot push. A `proven` push with no proof at the
+  a script error), the old stale list is empty, so the gate and the push use the
+  reading's own `stale_added` instead and the push opens with `Motion monitor
+  back after a gap. New: <cameras>.`; a camera already stale before the gap
+  sends nothing. Only a reading without a `stale_added` list (an older script,
+  or a missing or unreadable state file) falls back to the set difference, which
+  counts every camera still stale as added; that push opens with `Motion monitor
+  back after a gap - stale: <cameras>.`. `HA restarted.` marks the boot push.
+  Outside a gap, a `proven` push with no proof at the
   previous reading gets no extra lead: its existing
   `PROVEN event-path failure: <cameras>.` line already leads it. A `proven` push
   opens with `New proof: <cameras>.`, naming only the newly proven cameras, when a
   proof stood at the previous reading, even one that cleared in the same update
   (the PROVEN line then names only the new proof). A proof found in the same
-  update that adds a camera to the stale set, or as the monitor recovers from a
-  gap, is pushed by the stale-set change under that change's lead
-  (`New: <cameras>.` or the gap lead); its PROVEN line names the proof but does
-  not mark it new, and the boot push likewise lists every proof. If the proof
-  cleared before the push was sent, a proven push carries
-  `Proven broken: none at send time.` (after any `New proof:` lead) and no PROVEN
-  line. The fleet summary and any walk-test hint follow unchanged.
-  Without this lead, a page for a newly stale camera opened with a summary that
-  still listed a camera paged earlier, and it read like a repeat of that page.
+  update that adds a camera to the stale set is pushed by the stale-set change
+  under that change's lead (`New: <cameras>.`, or the gap lead after a gap); its
+  PROVEN line names the proof but does not mark it new, and the boot push
+  likewise lists every proof. A proof found as the monitor recovers from a gap,
+  with no camera newly stale, is pushed by the `proven` trigger under the lead
+  `Motion monitor back after a gap. New proof: <cameras>.`, and a proof that
+  stood before the gap sends nothing. The new proofs are the reading's
+  `proven_added`, which `cam_motion.py` publishes: cameras proven now that were
+  not at the previous poll that wrote its state file, each keyed to its last
+  event, so a camera proven again after it fired, or after a poll that left it
+  out of the stale set, is new. `proven_added` must be listed in the sensor's
+  `json_attributes` (an allowlist); without it the push opens `Motion monitor
+  back after a gap.` and repeats a standing proof after every reload. Both lists
+  are read from the trigger's own reading, not the sensor's current state,
+  because the automation runs queued. A poll that finishes while a command_line
+  reload removes the sensor, or while Home Assistant stops, still writes its
+  state file, so the next poll's lists no longer count a camera that first
+  turned stale (or proven) on exactly that poll. After the reload the gap push
+  reads the next poll's `stale_added` and `proven_added`, so neither is named.
+  After the restart the boot push reads only `stale_added`, so such a newly
+  stale camera is not paged as new; a proof found on that poll is still pushed
+  at boot on its PROVEN line, which lists every proof without marking one new.
+  That needs the reload or the stop inside the poll's ~0.3 s. If the proof
+  cleared before the push was sent, a proven push carries `Proven broken: none
+  at send time.` (after any `New proof:` lead) and no PROVEN line. The fleet
+  summary and any walk-test hint come after the lead. Without the lead, a page
+  for a newly stale camera opened with a summary that still listed a camera
+  paged earlier, and it read like a repeat of that page. The summary gives each
+  stale camera its own hours and applied window (`1 stale (<camera> 336.1h,
+  window 336h)`) and names the oldest camera only when it is not stale
+  (`; oldest overall <camera> 351.5h (window 456h, not stale)`).
 The staleness page carries TWO automated discriminators, printed strongest
   first. Ahead of them, a DOOR COVERAGE block (`door_evidence`) lists any camera
   failing its door and any stale camera with door trips; a line marked FAILING is
@@ -767,7 +826,9 @@ The staleness page carries TWO automated discriminators, printed strongest
   because the same result appears when a camera that fired only intermittently
   before its last event has diluted every partner's rate, or when the 30-day fetch
   has slid past its working period (the verdict states how many days the fit really
-  used, and names partners excluded only for too little history) — and a partner too sparse to reach
+  used, and names partners excluded only for too little history; when the camera
+  never co-fired with another camera in that history, it says there was no
+  co-fire rate to fit and names no partner) — and a partner too sparse to reach
   significance returns "inconclusive" with the p-value it could have reached.
   It never converts weak evidence into an all-clear.
 
@@ -813,15 +874,18 @@ The staleness page carries TWO automated discriminators, printed strongest
   verdict, never create one. Two other things end a latch: it is forgotten 90
   days after the proof (`LATCH_MAX_AGE_D`), and it is dropped once the recorder
   purges the camera's last motion event (the camera then reads "never seen in the
-  recorder"), so it lasts its full 90 days only while `purge_keep_days` exceeds
-  the days from the camera's last event to the proof plus 90; at the 30-day
-  minimum in `docs/operations.md` §9.5 it ends about 30 days after the camera's
-  last event. A poll that does not evaluate the camera keeps its latch: one at
-  which no camera has fired for 24 h (staleness is not evaluated, the stale set
-  is empty, and the camera gets no corroboration entry, so its latched proof is
-  not published), or one after its window was raised past its silence. When the
-  fleet resumes, the stale-set change that re-adds the camera pushes again, and
-  its PROVEN line names the latched proof.
+  recorder", or, when a retained-MQTT replay of that event is still recorded,
+  its staleness clock moves to the replay, which is kept once the real row
+  before it is gone; `docs/operations.md` §3), so it lasts its full 90 days
+  only while `purge_keep_days` exceeds the days from the camera's last event to
+  the proof plus 90; at the 30-day minimum in `docs/operations.md` §9.5 it ends
+  about 30 days after the camera's last event. A poll that does not evaluate
+  the camera keeps its latch: one at which no camera has fired for 24 h
+  (staleness is not evaluated, the stale set is empty, and the camera gets no
+  corroboration entry, so its latched proof is not published), or one after its
+  window was raised past its silence. When the fleet resumes, the stale-set
+  change that re-adds the camera pushes again, and its PROVEN line names the
+  latched proof.
 
   One structural blind spot is reported rather than papered over. Cameras that
   share a path co-fire at 85–95% with *each other* and only a few percent with
@@ -887,9 +951,11 @@ The staleness page carries TWO automated discriminators, printed strongest
   `stale_added` is non-empty. The `corroboration` attribute changes on most polls
   while a camera is stale (its verdict text moves), so a second condition lets a
   `proven` run continue only when the proven set gained a camera and the same
-  update added no camera to the stale set. When the update did add one, and on a
-  recovery from a gap, the stale-set change pushes instead, and its PROVEN line
-  names the proof. The automation runs queued, so triggers from one update no
+  update added no camera to the stale set. When the update did add one, the
+  stale-set change pushes instead, and its PROVEN line names the proof. After a
+  gap, a camera added and a camera newly proven are the reading's `stale_added`
+  and `proven_added`, so a camera or proof that stood before a reload sends
+  nothing. The automation runs queued, so triggers from one update no
   longer drop each other, and it keeps 50 traces, because every `proven` run the
   condition stops stores one. The 1-hour onset trigger no longer pushes - every
   transition that turns the binary on is also a stale-set change that
@@ -970,24 +1036,26 @@ on every 30-minute poll of `cam_motion.py`, for every camera that is not stale.
 It ships next to `cam_motion.py`; if it is missing or raises, `partial_loss` is
 published as `null` and the test's own dead-man pages.
 
-**Statistic.** Motion ON rows of all cameras are chained into clusters with the
-co-firing test's 5-minute linkage. For a target camera T and a partner P:
-`n_B`, `k_B` are P's clusters in the reference window and how many also contain
-T; `lb` is the Wilson 95 % lower bound of `k_B/n_B`; `n_R`, `k_R` are the same
-counts over the last 48 h; the tail is `P(X <= k_R)`, `X ~ Binomial(n_R, lb)`.
-The rate is conditional on P firing, so a quiet week does not move it - only T
-dropping out of scenes P still records does. The reference window is the latest
-27 days of usable time ending where the recent window starts (searched back at
-most 60 days); T's own stale silences and every all-entity recorder hole longer
-than 5 minutes are excluded as unobserved time.
+**Statistic.** Motion onsets of all cameras (ON rows, less the retained-MQTT
+replays `cam_motion.py` drops at a start; `docs/operations.md` §3) are chained
+into clusters with the co-firing test's 5-minute linkage. For a target camera T
+and a partner P: `n_B`, `k_B` are P's clusters in the reference window and how
+many also contain T; `lb` is the Wilson 95 % lower bound of `k_B/n_B`; `n_R`,
+`k_R` are the same counts over the last 48 h; the tail is `P(X <= k_R)`,
+`X ~ Binomial(n_R, lb)`. The rate is conditional on P firing, so a quiet week
+does not move it - only T dropping out of scenes P still records does. The
+reference window is the latest 27 days of usable time ending where the recent
+window starts (searched back at most 60 days); T's own stale silences and every
+all-entity recorder hole longer than 5 minutes are excluded as unobserved time.
 
 **Conviction.** A poll is a hit when some tested partner has tail x m < 1e-6
 (m = eligible partners, a Bonferroni factor), `k_R/n_R <= 0.33 x lb`, and, when
 the last 7 days of the reference hold at least 10 partner clusters,
 `k_R/n_R <= 0.5 x` that week's rate; T's own cluster rate has fallen to 67 % of
-its reference or less; and no other tested partner vetoes. A partner vetoes when
-it has at least 3 recent clusters and its co-fires would be improbable if T were
-really down to `0.33 x lb`: `P(X >= k_R | n_R, 0.33 x lb) < 0.01`. A partner is
+its reference or less; and no other tested partner vetoes. A tested partner (so
+one with at least 5 recent clusters, which is why `VETO_MIN_N` = 3 never binds)
+vetoes when its co-fires would be improbable if T were really down to
+`0.33 x lb`: `P(X >= k_R | n_R, 0.33 x lb) < 0.01`. A partner is
 eligible with `n_B >= 20`, `k_B >= 8` and `lb >= 0.15` (the co-firing test's own
 floors, passed in from `cam_motion.py`, never restated), and tested when it also
 has at least 5 recent clusters, fires at no more than 2x its reference cluster
@@ -997,14 +1065,22 @@ forced poll seconds after a scheduled one cannot satisfy it). The veto and the
 2x bar were set against a partner that starts firing on junk: Poisson junk
 injected into the real history at 1.0-2.5x a partner's cluster rate (288 runs)
 latched a false flag in 21 runs under an earlier power-floor veto and a 3x bar,
-and in 0 of 288 with the likelihood veto and the 2x bar.
+and in 0 of 288 with the likelihood veto and the 2x bar. Rebuilt on 2026-12-01
+over later history (6 junk sources x 6 rates x 8 starts, 2026-10-27..11-29,
+5 days each) and run with five junk draws, the grid latched a false flag in
+3-6 of 288 runs per junk draw. Every one was a 2-partner camera in a low-traffic
+group of cameras, in a quiet spell of its own (its own rate at 0.42-0.61 of its
+reference): junk on either partner convicted it at 1.6-2.0x that partner's usual
+cluster rate, while the other partner did not veto. It either saw the camera in
+3 of its 3 recent clusters, too few to be tested (5 needed), or was tested
+at 3 of 6 or 4 of 7, where its veto probability (0.11-0.27) stayed far above 0.01.
 
 **Power is published, and no flag is not an all-clear.** Each camera's entry in
 `partial_detail.cams` carries its status: `flagged` while it holds a flag;
 otherwise `testable` when even a total loss could convict it this poll,
 `underpowered` when tested but not even zero co-fires could, `untestable` when
 no partner is tested; `stale` when staleness owns it (with `dormant_since` for
-a dormant flag), and `no events in lookback` with no motion row in the ~62-day
+a dormant flag), and `no events in lookback` with no motion onset in the ~62-day
 lookback. `min_loss` is the smallest loss the most sensitive partner would
 convict at its expected count, and `partial_detail.cannot_convict` lists the
 cameras that could not have been convicted this poll. Measured by removing
@@ -1013,7 +1089,15 @@ losses of 100 / 90 / 80 / 67 / 50 % were caught in 18 / 17 / 14 / 6 / 4 of 24
 cases (staleness pages the missed total losses at 72 h), a day-only loss in 8 of
 24 and a night-only loss in 1 of 24, typically 40-50 h after onset. Slow
 declines are not detected. The same wording is published in
-`partial_detail.scope` and on the card.
+`partial_detail.scope` and on the card. Latency stretches when `lb` is near the
+0.15 floor and the camera still co-fires about once a day: each co-fire stays in
+the 48 h window for two days, and at lb 0.2005 with two eligible partners the
+window convicts 0, 1 or 2 co-fires only with at least 65, 79 or 90 partner
+clusters. Measured 2026-11-25..11-29: a camera that kept one close-approach
+co-fire a day was flagged 94.7 h after its last onset before the loss (1 of 80
+partner clusters against 223 of 989, lb 0.2005), while that partner logged
+64-82 clusters per 48 h. Its `lb` was that low because the reference still held
+days of an earlier loss of the same camera (see "Clearing is evidence-based").
 
 **Clearing is evidence-based.** While a camera is flagged, the span that
 convicted it is excluded from its reference, so the reference stays what it was
@@ -1030,7 +1114,24 @@ loss still present when it returns re-enters with the **same** `since` (no
 second page; an acknowledgement still matches), while recovery evidence held
 6 hours forgets the reference. Holding the flag itself through the silence
 would instead re-flag every camera back from a total outage for 40-46 h until a
-partner could re-test it, which a replay of the two real outages showed.
+partner could re-test it, which a replay of the two real outages showed. Only
+the open flag is kept out of the reference: a closed flag's span stays in it,
+and the earlier loss's days age out only 29 days after the loss ended (27 days
+of reference ending 48 h back). Those days pull `lb` down, so a return of the
+same loss can page later, and how much later jumps in steps with how many of
+those days are left rather than growing in proportion. In the case measured
+under "Power is published" (2026-11-25..11-29), about 11 of the 27 reference
+days were inside a loss whose flag had cleared on 11-13: `lb` was 0.20 against
+0.37 for the healthy fortnight before, and the flag came 94.7 h after the last
+onset; with that flag's span kept out of the camera's reference it came at
+41.7 h (lb 0.40). Replayed with the reference starting later, so that 10, 9, 5
+or 0 of those days were left in it, the flag came at 49.7, 46.2, 44.7 or
+41.7 h.
+The step falls where the lower `lb` lifts the partner clusters a 48 h window
+needs, for the one co-fire a day the camera still held, above the 57-82 its two
+busiest partners logged per 48 h. Keeping closed spans out in general was
+tried and rejected: it pulled later references back into an older activity
+regime and raised a 23-day flag in a healthy period.
 
 **Evidence times.** For a camera that is flagged or in a hit run - and only
 then, so the payload stays bounded - `partial_detail.cams.<camera>` carries

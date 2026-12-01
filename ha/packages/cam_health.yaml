@@ -2,12 +2,19 @@
 # Active webhook probe on :11080 — /api/camera_proxy can't be used (returns a
 # stale cached 200 on failure). Automations are storage-managed (created via API).
 # v3: fast freeze detection (byte-identical frame for N consecutive probes, ~10 min
-# vs the old 2h) + slow-snapshot flag — catches a wedged camera that returns a
+# vs the old 2h; since 2026-12-01 a probe over SLOW_SECS that returns a CHANGED frame
+# mid-streak continues the count, at most twice per streak and not after the camera
+# was down - a timeout served from a cache that changed) + slow-snapshot flag — catches a wedged camera that returns a
 # stale-but-valid 200 JPEG (the <cam_3> failure the old logic missed).
 # v4: fleet-stale fast indicator — a MAJORITY (>=5) of cameras byte-identical to their previous
-# probe simultaneously (healthy cams re-frame every probe; Ring dedupe tops out ~30s
-# << the 120s cadence) => snapshot pipeline is
-# serving stale frames fleet-wide; alerted after 5 min sustained (~3 cycles).
+# probe in one cycle; alerted after 5 min sustained (~3 cycles). A single-cycle reading is
+# NOT rare: 9 in 9.6 days (2026-11-21..12-01), none longer than one probe. Signature A (4):
+# all 9 identical at 10.08-10.17 s = Scrypted's 10 s snapshot timeout serving its cache (two
+# matched drops of the host's Ethernet link). Signature B (5): 5-8 of 9 identical in under
+# 1 s, so healthy cameras do repeat a frame across 120 s probes. The summary labels them
+# "snapshot timeouts, served cache" (median latency of the identical probes >= 9 s) or
+# "fast identical frames". The 5-min hold is what keeps them from paging; shortening it,
+# or paging on cameras_problem, would page about daily.
 # CAVEATS: only valid at the 120s scan cadence (probes <15s apart legitimately
 # read identical Ring snapshot-cache frames), and assumes the Ring-app Snapshot
 # Capture interval stays well below scan_interval (currently 15s vs 120s).
@@ -69,6 +76,14 @@ template:
 # Bars are per sensor because the poll intervals differ by 30x (120s .. 3600s).
 # The engine-log archive polls hourly and every run publishes an hourly-bucketed
 # updated_at, so last_updated advances once per run; 3 h = two missed runs plus slack.
+# No age attribute: a now()-derived attribute changes at every minute boundary and
+# at every monitor update, and each change is a recorder row. `ages_min` (removed
+# 2026-12-01) did that: about 1,840-2,570 rows a day, depending on the second of
+# the minute the monitors poll at (every start and command_line reload re-draws it).
+# The stalled-monitor card computes the ages itself when it is sent
+# (camera_monitor_stalled). `stalled` stays empty while every monitor is inside
+# its bar, so this entity writes a row only when a monitor crosses its bar or
+# comes back under it, and once a minute while one is past it.
   - binary_sensor:
       - name: Camera monitor stalled
         unique_id: camera_monitor_stalled
@@ -102,13 +117,3 @@ template:
               {% endif %}
             {% endfor %}
             {{ ns.v | join(', ') }}
-          ages_min: >-
-            {% set now_ts = as_timestamp(now()) %}
-            {% set ns = namespace(v=[]) %}
-            {% for e in ['sensor.camera_health', 'sensor.camera_visual_activity',
-                         'sensor.camera_flap_rate', 'sensor.camera_motion_stale',
-                         'sensor.camera_engine_log_archive'] %}
-              {% set st = states[e] %}
-              {% set ns.v = ns.v + ['%s=%d' % (e.split('.')[1], ((now_ts - as_timestamp(st.last_updated)) / 60) | round(0) if st is not none else -1)] %}
-            {% endfor %}
-            {{ ns.v | join(' ') }}

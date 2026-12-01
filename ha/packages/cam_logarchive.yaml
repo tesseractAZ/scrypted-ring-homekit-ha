@@ -38,9 +38,11 @@
 #               overlapping run report busy). Counted as a failed run.
 #
 # Deploy without a restart: command_line.reload, then template.reload,
-# input_button.reload and automation.reload. Check every camera binary_sensor is
-# off just before template.reload: it re-adds them, and an 'on' one re-fires its
-# onset automation. The first update of a reloaded command_line entity runs
+# input_button.reload and automation.reload. Just before template.reload, check
+# that the five camera binaries whose onset trigger has no not_from: unavailable
+# are off (ha/README.md step 4 lists them; here camera_log_archive_events): the
+# reload re-adds them, and an 'on' one re-fires its onset automation. The first
+# update of a reloaded command_line entity runs
 # inside the reload call; the script's 60 s work budget bounds it (the first
 # run backfills ~37 h of journal in 2-3 runs). Then confirm the state reads ok
 # or catchup.

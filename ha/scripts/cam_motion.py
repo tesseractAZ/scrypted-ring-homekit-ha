@@ -8,7 +8,9 @@ had been dead for a week.
 
 Source is the RECORDER DATABASE, not entity last_changed, deliberately:
 last_changed resets on every HA restart, which would mask staleness for the
-whole window after any restart. The recorder survives restarts.
+whole window after any restart. The recorder survives restarts. An onset is a
+recorder 'on' row, except the replay of a retained 'on' at an MQTT reconnect
+(see RETAINED-STATE REPLAY), which is dropped once, where the rows are read.
 
 Emits ONE JSON object on stdout, always, exit 0 (command_line sensor contract).
 """
@@ -127,7 +129,9 @@ DOOR_STATE_MAX_AGE_MIN = 45.0  # cam_flap runs every 10 min; older means it is n
 # already earned. It also survives a poll that does not evaluate the camera (a
 # quiet fleet, a raised window). It ends on the camera's next event, at
 # LATCH_MAX_AGE_D, or when the recorder purges the camera's last ON row (`last` then
-# has no cut for it, and the camera reads "never seen in the recorder"); a latch
+# has no cut for it, and the camera reads "never seen in the recorder", or, when a
+# replay of that event is newer, moves to the replay, which no longer has the real
+# row before it; see RETAINED-STATE REPLAY); a latch
 # lasts its full span only while purge_keep_days exceeds the days from the cut to
 # proven_at plus LATCH_MAX_AGE_D.
 LATCH_MAX_AGE_D = 90.0   # forget a latch this old even if the camera stays quiet
@@ -149,6 +153,41 @@ STALE_HOURS_OVERRIDES = {
 }
 FLEET_ACTIVE_HOURS = 24.0   # ...and someone else fired within this window
 QUERY_TIMEOUT_S = 20
+# RETAINED-STATE REPLAY. The MQTT broker holds a retained motionDetected value for
+# each camera, and Home Assistant re-reads it every time it (re)connects. When Home
+# Assistant stopped while a camera's motion was 'on' and no 'false' reached the broker
+# while it was down, that retained 'true' comes back as a NEW 'on' row about a second
+# after the 'unknown' row the start writes: an onset for an event already counted.
+# Measured 2026-11-27 (host reboot): <cam_4> 'on' 03:13:29.9Z (real), Home
+# Assistant stopped at 03:13:45Z with no 'off' recorded, 'unknown' 03:15:37.28Z, 'on'
+# 03:15:37.83Z (the replay, 0.55 s later and before the Scrypted container had
+# started), 'off' 03:16:03Z; the engine log has 7 onsets in that hour, the recorder 8.
+# A phantom onset resets the camera's staleness clock and adds a co-fire.
+# motion_onsets() drops an 'on' row when the entity's previous row is unknown or
+# unavailable, the row lands within REPLAY_WINDOW_S of it, AND the entity's last
+# on/off row before that gap was 'on' (a replay of an event already counted, or an
+# event the rows cannot tell from one: see LIMIT below). A real onset after a restart -
+# last known state 'off' - is kept. It runs once, on the rows ev_sql reads plus each
+# camera's rows from just before its last event before that window (ctx_sql in
+# main()), so the window edge hides neither row the rule looks at, and every consumer
+# below (the staleness clock `last`, corroboration, partial loss, recall, background
+# rates, the fleet-drop counts and the switch notes) sees the same onsets, whatever
+# the window's position. Over the 28 days to 2026-12-01 (15 starts, 135 'unknown'
+# rows) it drops 4 rows: that one and three <cam_9> rows (11-08 02:02:16Z, 11-08
+# 02:12:34Z, 11-11 03:13:24Z), each 0.54-0.55 s after a start's 'unknown' row. In
+# each case Home Assistant stopped inside the camera's ~30 s 'on' (15.6 s, 29.7 s and
+# 5.2 s after the real onset; the second 11-08 row replays the first, with no 'off'
+# between). The other 131 first rows after a start were 'off', and no 'on' after a
+# start followed an 'off', so no row that followed an 'off' was dropped.
+# LIMIT: when Home Assistant alone restarts (Scrypted and the broker stay up), the
+# earlier event's 'false' reaches the broker while Home Assistant is down and writes no
+# row, so a NEW event still 'on' at the reconnect leaves the same rows as a replay
+# (last on/off row 'on', then 'unknown', then 'on' within a second) and is dropped too.
+# The recorder rows cannot tell the two apart. The cost is bounded by that one event:
+# the staleness clock stays on the earlier onset, older by less than the downtime plus
+# that event's ~30 s (a stale page can come earlier, never later), and corroboration
+# loses that one event.
+REPLAY_WINDOW_S = 60.0
 # HEARTBEAT. Home Assistant rewrites last_updated only when the state or an
 # attribute CHANGES, and a healthy fleet emits a byte-identical payload for hours
 # - so a sensor whose update loop has STOPPED is indistinguishable from one that
@@ -207,10 +246,15 @@ HOST_GAP_ALERT_S = 900.0
 # DISCARDED RUN. Home Assistant 2026.10's command_line does not kill a command
 # that passes command_timeout (60 s here): it publishes 'unknown' and the script
 # runs on, its output thrown away. A run still going at DISCARD_AFTER_S when it
-# writes its state keeps the previous host_gap_seen_end and last_stale and exits
-# WITHOUT output, so "kept the old identity" and "nobody saw this run" are the
-# same set of runs and the first published poll carries the new outage or newly
-# stale camera. A normal run takes about 0.3 s on the reference host.
+# writes its state keeps the previous host_gap_seen_end, last_stale and last_proven
+# and exits WITHOUT output, so "kept the old identity" and "nobody saw this run" are
+# the same set of runs and the first published poll carries the new outage, newly
+# stale camera or new proof. A normal run takes about 0.3 s on the reference host.
+# One case is not covered: a run that finishes normally while a command_line reload
+# removes its entity writes its identity, but Home Assistant drops its output, so a
+# camera that first turned stale (or proven) on exactly that run is not in the next
+# reading's stale_added (or proven_added). It needs a reload inside that run's
+# ~0.3 s and a camera crossing its window on that same poll.
 DISCARD_AFTER_S = 55.0
 FLEET_DROP_WINDOW_S = 5400.0
 FLEET_DROP_BASE_DAYS = 14
@@ -232,7 +276,9 @@ PARTIAL_LOSS_ACK = {}
 PARTIAL_CLEARED_KEEP_S = 24 * 3600   # a cleared flag's reason stays visible this long
 PARTIAL_SCOPE = (
     "flags a camera that drops out of most of the motion its usual partners still "
-    "record, typically 40-50 h after onset. Replayed on this fleet it caught 18 of 24 "
+    "record, typically 40-50 h after onset; longer when its reference rate (lb) is near "
+    "the 0.15 floor and it still co-fires about once a day (measured 94.7 h, "
+    "2026-11-25..11-29, at lb 0.20). Replayed on this fleet it caught 18 of 24 "
     "total losses (staleness pages the rest at 72 h), 17 of 24 at 90%, 14 of 24 at 80%, "
     "6 of 24 at 67%, 4 of 24 at 50%, 8 of 24 day-only and 1 of 24 night-only losses; "
     "slow declines are not detected. No flag is not an all-clear: min_loss is the "
@@ -389,7 +435,12 @@ def corroborate(events, target, cut_ts, quiet_partners=None):
     gated_pre, gated_post = [], []
     if quiet_partners is None:
         quiet_partners = []
-    for partner in {c for _, c in ev} - {target}:
+    # Sorted: a set's order changes from one process to the next (string hashing is
+    # salted per process), and among tied rates the first partner reached becomes
+    # `best`, so each poll could name a different one (reviewed 2026-12-01: 8 polls of
+    # a camera with no co-fire before its cut named 4 different partners at 0.0%; that
+    # case now names none, below).
+    for partner in sorted({c for _, c in ev} - {target}):
         n_pre = [cl for cl in pre if partner in cl]
         n_post = [cl for cl in post if partner in cl]
         if len(n_pre) < CORROBORATE_MIN_PRE:
@@ -445,6 +496,24 @@ def corroborate(events, target, cut_ts, quiet_partners=None):
                     "quiet camera, and this test cannot see it. Check them "
                     "together, not one at a time." % names),
             }
+        days = max(0.0, (cut_ts - min(e[0] for e in ev)) / 86400.0) if ev else 0.0
+        if not any(target in cl and len(cl) > 1 for cl in pre):
+            # pre_hits is 0 for EVERY partner: no rate was fitted at all, so naming a
+            # "best" partner at 0.0% and the days it was "fitted on" (as the text
+            # below does) misreads an absence of data as a measurement.
+            own = sum(1 for t, c in ev if c == target and t < cut_ts)
+            if days <= 0.0:
+                why = ("its last event is older than the %.0f days of history fetched"
+                       % CORROBORATE_LOOKBACK_D)
+            elif not own:
+                why = "no motion in the %.1f days before its last event" % days
+            else:
+                why = ("its %d other event(s) in the %.1f days before its last event "
+                       "never co-fired with another camera" % (own, days))
+            return {"testable": False, "best_rate": best["rate"] if best else None,
+                    "partner": None,
+                    "verdict": ("cannot be tested by co-firing - %s - no co-fire rate "
+                                "to fit. It is not evidence either way" % why)}
         return {"testable": False, "best_rate": best["rate"] if best else None,
                 "partner": best["partner"] if best else None,
                 "verdict": ("cannot be tested by co-firing - no partner with at least %d "
@@ -459,7 +528,7 @@ def corroborate(events, target, cut_ts, quiet_partners=None):
                                 100 * CORROBORATE_MIN_RATE,
                                 ("%s %.1f%%" % (best["partner"], 100 * best["rate"]))
                                 if best else "none",
-                                max(0.0, (cut_ts - min(e[0] for e in ev)) / 86400.0) if ev else 0.0,
+                                days,
                                 "".join(x for x in (
                                     ("; %s co-fired at that rate but on too little history"
                                      % ", ".join(sorted(gated_pre))) if gated_pre else "",
@@ -626,6 +695,38 @@ def vision_merged(entry):
         if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
             out.append(float(v))
     return out
+
+
+def motion_onsets(rows):
+    """[(ts, cam, state)] - every recorder row of the motion entities, oldest first -
+    -> (onsets [(ts, cam)], replays [(ts, cam, gap_row_ts, last_on_ts)]).
+
+    An onset is an 'on' row that is not a retained-state replay (see RETAINED-STATE
+    REPLAY): dropped is an 'on' row whose previous row of the same entity is
+    'unknown' or 'unavailable', that lands within REPLAY_WINDOW_S of that row, and
+    whose entity's last 'on'/'off' row before it was 'on'. A verdict depends only on
+    the row's previous row and its last 'on'/'off' row, so it is the same over any
+    rows that hold both: main() passes each camera's rows from its last 'off' before
+    its newest ON row ahead of the window, so the window edge never hides them. When
+    `rows` holds no previous row, or no 'on'/'off' row before the gap (the start of
+    the recorder's history: the rows were purged), the row is KEPT: a false onset (a
+    staleness clock reset early, one extra co-fire) costs less than a lost one, which
+    could hide a real event and, for a camera that fires rarely, page it as stale."""
+    prev, real = {}, {}
+    out, replays = [], []
+    for ts, cam, st in rows:
+        p, r = prev.get(cam), real.get(cam)
+        if st == "on":
+            if (p is not None and p[0] in ("unknown", "unavailable")
+                    and ts - p[1] <= REPLAY_WINDOW_S
+                    and r is not None and r[0] == "on"):
+                replays.append((ts, cam, p[1], r[1]))
+            else:
+                out.append((ts, cam))
+        prev[cam] = (st, ts)
+        if st in ("on", "off"):
+            real[cam] = (st, ts)
+    return out, replays
 
 
 def motion_clusters(ts, link=None):
@@ -1102,6 +1203,7 @@ def emit(payload):
         "host_gap_new_end": None,
         "fleet_drop": None,
         "stale_added": None,
+        "proven_added": None,
         "visual_hours": None,
         "visual_localized_hours": None,
         "visual_localized_count": None,
@@ -1132,11 +1234,35 @@ def main():
 
     entities = {"binary_sensor.%s_motion" % c: c for c in CAMS}
     placeholders = ",".join("?" * len(entities))
+    # Each camera's newest ON row at or before the start of the fetched window (ev_sql
+    # below). It is not itself the staleness clock: it anchors ctx_sql.
     sql = (
         "SELECT m.entity_id, MAX(s.last_updated_ts) "
         "FROM states s JOIN states_meta m ON s.metadata_id = m.metadata_id "
-        "WHERE m.entity_id IN (%s) AND s.state = 'on' "
+        "WHERE m.entity_id IN (%s) AND s.state = 'on' AND s.last_updated_ts <= ? "
         "GROUP BY m.entity_id" % placeholders
+    )
+    # WINDOW-EDGE CONTEXT, run once per camera that sql returned: the camera's rows, in
+    # any state, from its last 'off' before that ON row (the start of the recorder's
+    # history when there is none) up to the window start. motion_onsets() judges an
+    # 'on' row by the entity's previous row and its last on/off row; for every row
+    # from that 'off' on, both are in what is read, so the rule gives the same verdict
+    # on the window's rows and on the camera's last onset before the window as it
+    # would over the whole recorder. Without it the edge hid the real 'on' a replay
+    # repeats: about 62 days into a silence that began with a replay, the replay
+    # counted again, in the window and then as the camera's last event, moved the cut
+    # with no new event and orphaned a proof latch keyed to the real one. The first
+    # 'on' after that 'off' is always kept, so a camera with an ON row before the
+    # window always has an onset there. Rows read: usually that 'off', the ON row and
+    # its 'off'; a silent camera adds the start rows of every restart since.
+    ctx_sql = (
+        "SELECT s.last_updated_ts, s.state "
+        "FROM states s JOIN states_meta m ON s.metadata_id = m.metadata_id "
+        "WHERE m.entity_id = ? AND s.last_updated_ts <= ? AND s.last_updated_ts >= "
+        "COALESCE((SELECT s2.last_updated_ts FROM states s2 JOIN states_meta m2 "
+        "ON s2.metadata_id = m2.metadata_id WHERE m2.entity_id = ? AND s2.state = 'off' "
+        "AND s2.last_updated_ts < ? ORDER BY s2.last_updated_ts DESC LIMIT 1), 0) "
+        "ORDER BY s.last_updated_ts, s.state_id"
     )
     # COALESCE to the cutoff so a gap that STRADDLES the lookback edge is
     # truncated to the visible part rather than dropped entirely: without it the
@@ -1152,18 +1278,23 @@ def main():
         "COALESCE(LAG(last_updated_ts) OVER (ORDER BY last_updated_ts), ?) "
         "AS prev FROM states WHERE last_updated_ts > ?)"
     )
-    # Every motion ON row over the corroboration window, for the co-firing test.
+    # Every motion row, in any state, over the longest lookback, oldest first (state_id
+    # orders rows written in the same instant). motion_onsets() turns them into the ONE
+    # onset list every consumer reads (see RETAINED-STATE REPLAY): it needs the rows
+    # around each 'on', which an ON-only fetch does not return.
     ev_sql = (
-        "SELECT s.last_updated_ts, m.entity_id "
+        "SELECT s.last_updated_ts, m.entity_id, s.state "
         "FROM states s JOIN states_meta m ON s.metadata_id = m.metadata_id "
-        "WHERE m.entity_id IN (%s) AND s.state = 'on' AND s.last_updated_ts > ? "
-        "ORDER BY s.last_updated_ts" % placeholders
+        "WHERE m.entity_id IN (%s) AND s.last_updated_ts > ? "
+        "ORDER BY s.last_updated_ts, s.state_id" % placeholders
     )
     host_gap_min = None
     gaps24 = []
     newest_row = None
     motion_events = []
     motion_events_all = []   # the partial-loss lookback (~62 d, longer than 30 d)
+    pre_onsets = []          # onsets in ctx_sql's rows (at or before the window start)
+    motion_replays = []      # rows motion_onsets() dropped (kept in MOTION_STATE)
     try:
         with open(MOTION_STATE) as fh:
             prev_state = json.load(fh)
@@ -1176,17 +1307,24 @@ def main():
     try:
         conn = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=QUERY_TIMEOUT_S)
         try:
-            rows = conn.execute(sql, list(entities.keys())).fetchall()
             ev_cut = time.time() - CORROBORATE_LOOKBACK_D * 86400
-            # One fetch serves both: every pre-existing consumer gets EXACTLY the
-            # rows it got before (the same `> ev_cut` predicate, applied here).
+            # One fetch serves both: the 30-day consumers get the same onsets cut at
+            # the same `> ev_cut` predicate they always used, applied here.
             pl_cut = ev_cut
             if _pl is not None:
                 pl_cut = min(ev_cut, time.time() - _pl.lookback_s())
-            motion_events_all = [
-                (float(t), entities[e]) for t, e in
+            rows = conn.execute(sql, list(entities.keys()) + [pl_cut]).fetchall()
+            ctx = []     # per camera, oldest first, all before ev_sql's rows
+            for e, ts in rows:
+                if ts:
+                    ctx += [(float(t), entities[e], st) for t, st in
+                            conn.execute(ctx_sql, (e, pl_cut, e, ts)).fetchall()]
+            onsets, motion_replays = motion_onsets(ctx + [
+                (float(t), entities[e], st) for t, e, st in
                 conn.execute(ev_sql, list(entities.keys()) + [pl_cut]).fetchall()
-            ]
+            ])
+            pre_onsets = [x for x in onsets if x[0] <= pl_cut]
+            motion_events_all = [x for x in onsets if x[0] > pl_cut]
             motion_events = [x for x in motion_events_all if x[0] > ev_cut]
             cutoff = time.time() - HOST_GAP_LOOKBACK_H * 3600
             g = conn.execute(gap_sql, (PARTIAL_GAP_MIN_S, cutoff, cutoff)).fetchone()
@@ -1228,7 +1366,11 @@ def main():
         fail("recorder query: %s" % exc)
 
     now = time.time()
-    last = {entities[e]: ts for e, ts in rows if ts}
+    # The staleness clock: each camera's newest onset of all time (see WINDOW-EDGE
+    # CONTEXT). Per camera both lists run oldest first, so each camera ends on its newest.
+    last = {}
+    for t, c in pre_onsets + motion_events_all:
+        last[c] = t
     alert_gaps = [p for p in gaps24 if p[1] - p[0] > HOST_GAP_ALERT_S]
     host_gap_last_end = int(alert_gaps[-1][1]) if alert_gaps else None
     host_gap_last_min = None
@@ -1293,7 +1435,16 @@ def main():
     # Cameras stale now that were not at the previous poll that wrote the state
     # file. camera_motion_dead_alert's start-up push reads it: a camera that
     # turns stale at the poll Home Assistant runs while starting is set before
-    # any trigger attaches, so no change of `stale` can ever page it.
+    # any trigger attaches, so no change of `stale` can ever page it. Its push
+    # gate reads it too whenever the previous READING was no reading (unavailable,
+    # unknown, no stale list, or an error - a command_line reload, a timeout, a
+    # script error): the trigger's old stale list is then empty, and only this,
+    # measured against last_stale in MOTION_STATE, tells a newly stale camera from
+    # one paged before the gap. last_stale survives reloads and restarts (it is a
+    # file), is not written by a fail() reading (it exits first) or by a discarded
+    # run (see DISCARDED RUN), and with no usable file - missing, unreadable, not a
+    # dict, or last_stale not a list - stale_added is None, never [], and the
+    # automation falls back to its own set difference (a repeat, not a miss).
     prev_stale = prev_state.get("last_stale")
     stale_added = sorted(set(stale) - set(prev_stale)) if isinstance(prev_stale, list) else None
 
@@ -1600,6 +1751,33 @@ def main():
         except (TypeError, ValueError):  # a malformed latch is no latch
             continue
 
+    # PROVEN ADDED. The cameras this reading publishes as proven (corroboration
+    # broken: a fresh proof or a latched one) that the previous poll that wrote the
+    # state file did not, each keyed to its cut (its last event, the key a proof
+    # latch uses): a camera proven again after an event moved its cut is new. The
+    # set kept is the PUBLISHED one, last_proven {camera: cut}, beside last_stale and
+    # under the same rules (not written by a fail() reading or a discarded run). It is
+    # not the latch set: a latch is carried through a quiet poll that publishes no
+    # proof, so a camera that leaves the stale set and comes back proven is new here,
+    # as it is in stale_added. camera_motion_dead_alert's 'proven' trigger reads it
+    # after a gap, when the trigger's old corroboration is empty. With no usable file,
+    # or last_proven not a dict, proven_added is None, never [] (the automation then
+    # falls back to its own set difference: a repeat, not a miss); a malformed entry
+    # never matches, so that camera counts as new.
+    proven = sorted(c for c, v in corroboration.items() if v.get("broken"))
+    proven_cut = {c: float(last[c]) for c in proven if last.get(c) is not None}
+    prev_proven = prev_state.get("last_proven")
+    proven_added = None
+    if isinstance(prev_proven, dict):
+        proven_added = []
+        for c in proven:
+            try:
+                same = abs(float(prev_proven[c]) - proven_cut[c]) < 1.0
+            except Exception:  # noqa: BLE001 - absent or malformed: not seen before
+                same = False
+            if not same:
+                proven_added.append(c)
+
     # PARTIAL LOSS. Every non-stale camera, every poll. partial_loss is None
     # (never []) and partial_detail carries the error whenever the test did not
     # run, so "nothing flagged" is never published by a failure.
@@ -1704,7 +1882,7 @@ def main():
         background = None
     # Written atomically: cam_flap.py reads this file too, and a torn write would
     # read as "no background" (safe) but also cost the proof latches (not safe).
-    identity = {"last_stale": stale, "host_gap_seen_end": seen_end}
+    identity = {"last_stale": stale, "last_proven": proven_cut, "host_gap_seen_end": seen_end}
     discard = time.monotonic() - _T0 > DISCARD_AFTER_S   # see DISCARDED RUN
     if discard:
         identity = {k: prev_state[k] for k in identity if k in prev_state}
@@ -1719,6 +1897,11 @@ def main():
                        "host_gaps": gap_cache if isinstance(gap_cache, dict) else None,
                        "witness_log": witness_log,
                        "fleet_drop_latch": fleet_latch,
+                       # the rows motion_onsets() dropped among the rows this poll read
+                       # (the window and each camera's window-edge context), for review
+                       # only: [[ts, camera, gap row ts, last 'on' ts]]
+                       "motion_replays": [[round(a, 3), c, round(b, 3), round(d, 3)]
+                                          for a, c, b, d in motion_replays],
                        "polled_at": now}, **identity), fh)
         os.replace(tmp, MOTION_STATE)
     except Exception:  # noqa: BLE001 - losing the latch must not fail the sensor
@@ -1736,17 +1919,24 @@ def main():
     # it was (e.g. "151h vs 72h" when the applied window was 120h).
     applied_window = {c: STALE_HOURS_OVERRIDES.get(c, STALE_HOURS) for c in CAMS}
     oldest_cam = max(seen, key=lambda c: seen[c])
+    # Each stale camera with its OWN hours and window, and the oldest camera named as
+    # such only when it is not one of them, marked "not stale": the summary leads the
+    # push, and "N stale (cam >336h); oldest other_cam 351.5h" read as if other_cam
+    # were the worse case when it was inside its own, longer window. Every consumer
+    # prints it whole (camera_motion_dead_alert's card and push); none parses it.
     if stale:
-        summary = "%d stale (%s); oldest %s %.1fh" % (
-            len(stale),
-            ", ".join("%s >%.0fh" % (c, applied_window[c]) for c in stale),
-            oldest_cam, seen[oldest_cam],
-        )
+        summary = "%d stale (%s)" % (len(stale), "; ".join(
+            "%s %s, window %.0fh" % (
+                c, ("%.1fh" % hours[c]) if hours[c] is not None else "never seen",
+                applied_window[c]) for c in stale))
+        if oldest_cam not in stale:
+            summary += "; oldest overall %s %.1fh (window %.0fh, not stale)" % (
+                oldest_cam, seen[oldest_cam], applied_window[oldest_cam])
     else:
-        summary = "0 stale; oldest %s %.1fh" % (oldest_cam, seen[oldest_cam])
+        summary = "0 stale; oldest %s %.1fh (window %.0fh)" % (
+            oldest_cam, seen[oldest_cam], applied_window[oldest_cam])
     if not fleet_active:
         summary = "fleet quiet (no motion anywhere in %.0fh) - staleness not evaluated" % FLEET_ACTIVE_HOURS
-    proven = sorted(c for c, v in corroboration.items() if v.get("broken"))
     if proven:
         summary = "EVENT PATH BROKEN: %s | %s" % (", ".join(proven), summary)
     if fleet_drop.get("active"):
@@ -1772,6 +1962,7 @@ def main():
         "host_gap_new_end": host_gap_new_end,
         "fleet_drop": fleet_drop,
         "stale_added": stale_added,
+        "proven_added": proven_added,
         "visual_hours": visual_hours,
         "visual_localized_hours": localized_hours,
         "visual_localized_count": localized_count,
