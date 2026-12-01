@@ -2,7 +2,7 @@
 
 One [Scrypted](https://github.com/koush/scrypted) session is the only Ring cloud client on the automation side. It serves every camera to Apple HomeKit (with HomeKit Secure Video) and to Home Assistant. Around it runs a purpose-built monitoring and log-forensics stack:
 
-- **six Python scripts:** five monitors plus the partial-loss detector module that `cam_motion.py` imports, ≈7,400 lines, standard library plus Pillow;
+- **six Python scripts:** five monitors plus the partial-loss detector module that `cam_motion.py` imports, ≈7,800 lines, standard library plus Pillow;
 - **37 Home Assistant automations;**
 - **5 command-line sensors.**
 
@@ -31,9 +31,9 @@ The repository holds the deployable monitors, packages and automations as saniti
 - **Four per-camera tiers.**
   - *Down:* 2 consecutive hard failures.
   - *Pending:* a first miss. It is never counted as healthy, so a total probe blackout cannot publish "all OK".
-  - *Stale snapshot:* 6 byte-identical frames in a row, which is how a timed-out snapshot served from cache gives itself away.
+  - *Stale snapshot:* 6 byte-identical frames in a row, which is how a timed-out snapshot served from cache gives itself away. A probe over 9 s that returns a different frame mid-streak (a timeout served from a cache that changed) continues the count instead of restarting it, at most twice per streak and not after the camera was down.
   - *Slow:* 2 consecutive probes over 9 s, a bar set above the 4–7 s contention band of concurrent probing.
-- **Fleet indicators in one cycle.** FLEET-STALE and FLEET-MISS are raised when at least 5 of the 9 cameras repeat their previous frame or fail in a single probe cycle, without waiting for per-camera streaks. They page once that has held for 5 minutes. A tier already raised when Home Assistant starts cannot fire its own trigger, and after every host reboot FLEET-MISS is raised then, because the first probe runs before the Supervisor starts the engine add-on; a start-up check pages any such tier that is still raised after 8 minutes (30 for slow or stale snapshots).
+- **Fleet indicators in one cycle.** FLEET-STALE and FLEET-MISS are raised when at least 5 of the 9 cameras repeat their previous frame or fail in a single probe cycle, without waiting for per-camera streaks. They page once that has held for 5 minutes. A tier already raised when Home Assistant starts cannot fire its own trigger, and after every host reboot FLEET-MISS is raised then, because the first probe runs before the Supervisor starts the engine add-on; a start-up check pages any such tier that is still raised after 8 minutes (30 for slow or stale snapshots). A one-cycle FLEET-STALE reading happens about daily; the summary labels it `snapshot timeouts, served cache` or `fast identical frames`.
 
 ### Visual activity: `cam_vision.py`
 - **Block-grid frame differencing.** Each frame becomes a 48×30 luma thumbnail compared in an 8×6 block grid after median lighting normalisation. A change counts only when it is *localized*: at least 2 hot blocks and no more than 70 % of the frame, so a global lighting shift is not motion.
@@ -56,7 +56,7 @@ The repository holds the deployable monitors, packages and automations as saniti
   - When those partners keep firing and the quiet camera's co-fires stop, the camera is shown broken at α = 10⁻³ (Wilson interval). The proof latches and clears itself on the camera's next real event; it is also forgotten 90 days after the proof, or sooner once the recorder purges the camera's last motion event (about 30 days after that event at a 30-day `purge_keep_days`; see docs/operations.md §9.5). A poll that does not evaluate the camera, such as one at which no camera has fired in the last 24 h, keeps the latch, so the proof is back when the fleet resumes.
 - **Partial-loss detection.**
   - A camera can keep firing but drop out of most of the activity its partners record. A binomial tail test with Bonferroni correction (α = 10⁻⁶ per camera-poll) looks for this on a 48-hour window against a 27-day baseline, guarded by a likelihood veto.
-  - In replay it caught 14–18 of 24 losses of 80–100 %, typically 40–50 h after onset. Losses below about 75 % and day-only or night-only losses are mostly missed, and slow declines are not detected. The test publishes its own statistical power, so "no flag" is never mistaken for an all-clear.
+  - In replay it caught 14–18 of 24 losses of 80–100 %, typically 40–50 h after onset (94.7 h in one measured case, 2026-11-25..11-29, where the reference rate was near its floor and the camera still co-fired about once a day). Losses below about 75 % and day-only or night-only losses are mostly missed, and slow declines are not detected. The test publishes its own statistical power, so "no flag" is never mistaken for an all-clear.
   - A flag clears only on recovery evidence held for 6 h, never because time has passed. A camera that goes fully silent passes to the staleness check, and its flag is kept dormant.
 - **Chance and coverage models.**
   - Per-camera, per-hour background firing rates over 7 days estimate how often motion coincides by chance.
@@ -114,7 +114,7 @@ The repository holds the deployable monitors, packages and automations as saniti
 
 ### Engineering and supply chain
 - **Contract-checked in CI.**
-  - All 139 published sensor attributes are checked against each package's allowlist in both directions.
+  - All 140 published sensor attributes are checked against each package's allowlist in both directions.
   - Every automation parses, and each one that carries an `id` is checked against its filename.
   - A public-repo hygiene sweep runs generic patterns plus instance patterns loaded from a CI secret, in a job that isolates that secret.
 - **Hardened pipeline.**

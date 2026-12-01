@@ -32,6 +32,7 @@ command_line:
         - host_gap_new_end
         - fleet_drop
         - stale_added
+        - proven_added
         - applied_window
         - visual_localized_hours
         - visual_localized_count
@@ -44,6 +45,9 @@ command_line:
 
 template:
   - binary_sensor:
+      # State only (2026-12-01): its copy of the sensor's `summary` changed on every
+      # poll (48 recorder rows a day) and nothing read it; the motion automations
+      # read the summary from sensor.camera_motion_stale itself.
       - name: Camera motion stale
         unique_id: camera_motion_stale_problem
         device_class: problem
@@ -52,8 +56,6 @@ template:
         availability: >-
           {{ states('sensor.camera_motion_stale') not in ['unknown','unavailable']
              and state_attr('sensor.camera_motion_stale','error') is none }}
-        attributes:
-          summary: "{{ state_attr('sensor.camera_motion_stale','summary') }}"
       # ON while at least one camera that still fires has dropped out of most of
       # the motion its usual partner cameras keep recording. UNAVAILABLE - never
       # off - whenever the test did not run (partial_loss null), so a failure can
