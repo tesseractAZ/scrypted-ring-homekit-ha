@@ -291,6 +291,18 @@ PARTIAL_SCOPE = (
 # cached in MOTION_STATE and each poll scans only the rows written since the
 # previous scan; a missing or unusable cache costs one full scan.
 PARTIAL_GAP_MIN_S = 300.0
+# DAY AND NIGHT for the partial-loss EXIT (partial_loss.py, DAY AND NIGHT): where the
+# reference shows the camera co-firing by day and by night, a judged band holds the
+# flag only while its co-fires are improbably few for a band back at half its own
+# bound. Night is the sun below the horizon, read
+# from the recorder's sun.sun rows over the same lookback (state changes only,
+# oldest first, passed as partial_shared()'s optional NIGHT). No clock or time
+# zone is involved. Without those rows (sun integration removed, rows purged, a
+# query failure) the check is off, partial_detail.night_error says why, and a flag
+# clears on the whole-window evidence alone. Read 2026-12-04 from /api/history
+# (attribute rows included): sun.sun wrote 268-269 rows a day over 12-01..12-03,
+# one every ~5.4 min, so 62 days are ~17,000 rows and ~124 state changes.
+SUN_ENTITY = "sun.sun"
 # ATTRIBUTE BUDGET. The recorder stores NO attributes for a state whose
 # attributes pass 16 KB (it logs a warning and keeps the state alone), and every
 # review reads this sensor's history. The evidence times partial_loss.py publishes
@@ -825,6 +837,20 @@ def recall_deaf(ent):
     return "cap" if run >= RECALL_RUN_CAP else None
 
 
+def sun_changes(rows):
+    """[(ts, state)] of sun.sun, oldest first -> [[ts, night], ...] at each change of
+    above_horizon / below_horizon (night = below). Other states (unknown,
+    unavailable) are skipped: the last known side holds until the next one."""
+    out = []
+    for t, st in rows:
+        if st not in ("above_horizon", "below_horizon"):
+            continue
+        night = st == "below_horizon"
+        if not out or out[-1][1] != night:
+            out.append([float(t), night])
+    return out
+
+
 def partial_shared():
     """The co-firing constants partial_loss.py reuses - passed, never restated."""
     return {"LINK_S": CORROBORATE_LINK_S, "MIN_PRE": CORROBORATE_MIN_PRE,
@@ -1303,6 +1329,7 @@ def main():
     except Exception:  # noqa: BLE001 - every consumer below has its own fallback
         prev_state = {}
     gap_cache, gap_error = prev_state.get("host_gaps"), None
+    night_rows, night_error = None, None
     witness_rows, witness_error = {}, {}
     try:
         conn = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=QUERY_TIMEOUT_S)
@@ -1339,6 +1366,16 @@ def main():
                                                time.time() - _pl.lookback_s())
                 except Exception as exc:  # noqa: BLE001
                     gap_error = "recorder gap scan failed: %s" % exc
+                try:  # the exit's day/night input: a failure turns that check off
+                    night_rows = sun_changes(conn.execute(
+                        "SELECT s.last_updated_ts, s.state FROM states s JOIN states_meta m "
+                        "ON s.metadata_id = m.metadata_id WHERE m.entity_id = ? "
+                        "AND s.last_updated_ts > ? ORDER BY s.last_updated_ts, s.state_id",
+                        (SUN_ENTITY, pl_cut)).fetchall())
+                    if not night_rows:
+                        night_rows, night_error = None, "no %s rows in the lookback" % SUN_ENTITY
+                except Exception as exc:  # noqa: BLE001
+                    night_rows, night_error = None, "%s rows unreadable: %s" % (SUN_ENTITY, exc)
             for wcam, cfg in WITNESS.items():
                 kinds = list(cfg["on"]) + list(cfg["off"])
                 args = kinds + [time.time() - WITNESS_LOOKBACK_D * 86400]
@@ -1799,7 +1836,8 @@ def main():
         host_gaps = (gap_cache or {}).get("gaps") if isinstance(gap_cache, dict) else None
         pres, partial_state = _pl.evaluate(
             motion_events_all, now, prev_partial, cams=CAMS, stale_now=set(stale),
-            gaps=host_gaps or [], shared=partial_shared())
+            gaps=host_gaps or [],
+            shared=dict(partial_shared(), **({"NIGHT": night_rows} if night_rows else {})))
         for e in pres["events"]:
             if e["kind"] == "exit":
                 partial_cleared[e["cam"]] = dict(
@@ -1837,6 +1875,10 @@ def main():
             # The test still runs - a recorder hole is then counted as observed
             # time, which understates a camera's own rate - but it says so.
             partial_detail["gap_error"] = gap_error or "no recorder gap list"
+        if night_error:
+            # The exit's day/night check is off (a flag clears on the whole
+            # 48 h window alone); the test itself runs.
+            partial_detail["night_error"] = night_error
     except Exception as exc:  # noqa: BLE001 - an annotation must never fail the sensor
         partial_loss, partial_state = None, prev_partial
         partial_detail = {"error": "partial loss failed: %s" % exc}

@@ -2,7 +2,7 @@
 
 One [Scrypted](https://github.com/koush/scrypted) session is the only Ring cloud client on the automation side. It serves every camera to Apple HomeKit (with HomeKit Secure Video) and to Home Assistant. Around it runs a purpose-built monitoring and log-forensics stack:
 
-- **six Python scripts:** five monitors plus the partial-loss detector module that `cam_motion.py` imports, ≈7,800 lines, standard library plus Pillow;
+- **six Python scripts:** five monitors plus the partial-loss detector module that `cam_motion.py` imports, ≈8,400 lines, standard library plus Pillow;
 - **37 Home Assistant automations;**
 - **5 command-line sensors.**
 
@@ -66,13 +66,13 @@ The repository holds the deployable monitors, packages and automations as saniti
 - **Vision cross-checks.** Frame differencing annotates each stale camera's verdict without changing the flag. Two or more localized scene changes with no motion event read "detection/event path suspect". A quiet scene is called consistent with vacancy only when the camera's measured vision recall supports it. That recall is scored with a trailing-miss run test.
 
 ### Stream and log forensics: `cam_flap.py`
-- **HKSV recording-failure rate** per camera over up to 6 hours, parsed from the last 60,000 lines of the Scrypted engine journal and a small persisted record of the failures those lines no longer reach. The window is the span that record has observed: 6 hours once full; with no usable record, or after a gap in the polls that the 60,000-line slice does not bridge, it restarts at the slice and grows back to 6 hours. A camera is flagged at 2 or more failures per hour with at least 3 failures in the window, which is 12 failures in a full window, and pages once that has held for 20 minutes.
+- **HKSV recording-failure rate** (recording errors, plus lost clips: clips the hub closed with TIMEOUT that logged no recording error) per camera over up to 6 hours, parsed from the last 60,000 lines of the Scrypted engine journal and a small persisted record of the failures those lines no longer reach. The window is the span that record has observed: 6 hours once full; with no usable record (one written by a `cam_flap.py` older than 2026-12-06 holds no lost-clip verdicts and counts as none), or after a gap in the polls that the 60,000-line slice does not bridge, it restarts at the slice and grows back to 6 hours. A camera is flagged at 2 or more failures per hour with at least 3 failures in the window, which is 12 failures in a full window, and pages once that has held for 20 minutes.
 - **HAP close-code split.** Error-coded HomeKit closes are split by reason code into hub TIMEOUT, CANCELLED and every other code, and the three always sum to the lumped count. Measured timing showed what each code means:
-  - every CANCELLED landed 12.0 s after the clip's last fragment, a normal clip end;
-  - every TIMEOUT landed 16–17 s after, a stream that stopped.
+  - every CANCELLED landed 12.0 s after the clip's last fragment, a normal clip end (16 closes, 2026-10-01..10-03);
+  - every TIMEOUT followed a stream that stopped. The 3 of 2026-10-01..10-03 landed 16–17 s after the clip's last fragment. Of the 167 on 2026-10-30..12-04, 163 came 10 s or more after their clip's last fragment (or its start); in the other 4 the clip's data resumed 9–20 ms before the close, after a 16.0–16.6 s gap.
 
-  So an error-coded close is not read as a fault on its own.
-- **Mid-session video stalls:** a hub TIMEOUT close after 10 s or more without a fragment, or an ffmpeg failure while the session is up. Each session counts once, and stalls stay out of the paging metric.
+  So the lumped error-coded close count is not read as a fault. A TIMEOUT close is: its clip counts once among the camera's recording failures, through its recording error if it logged one. Of those 167 TIMEOUT closes, 151 logged no recording error.
+- **Mid-session video stalls:** a hub TIMEOUT close after 10 s or more without a fragment, or an ffmpeg failure while the session is up. Each session counts once. The episode count does not page; the clips the hub closed with TIMEOUT do (see above).
 - **A push-decrypt tripwire,** counted once per failure. Each failure can be a lost motion event, because Ring motion arrives only as these pushes. Since Ring plugin 0.0.147 it sees only the failures the receiver rethrows, so a rate of 0 does not clear the push path (see [Operations §3](docs/operations.md#3-motion--doorbell-press--home-assistant-mqtt)).
 - **Probe-shortfall accounting,** which flags a camera whose logged snapshot requests fall below 75 % of the expected probe cycles.
 

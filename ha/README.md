@@ -512,27 +512,31 @@ samples the distribution is bimodal — p50 0, p95 2.16/h, p99 15.6/h — so a b
 the valley around 6/h is easy to pick and would have fired on four episode-days in
 55. The problem is that none of those episodes cost anything. On the largest
 (peak 25.6/h, 108 raw errors, ~15 h) motion delivery was completely normal, no
-camera went down, and the recording-error rate — the metric that *is* wired — was
+camera went down, and the recording-error rate — the wired metric at the time — was
 flat zero. The one episode that involved real trouble had already paged through
 `camera_flap_alert` and `camera_health_alert`. High `stream_errors` does correlate
 with recording errors (32% of samples vs 11%), but recording errors are already
-the alert metric, so wiring this would add duplicate and false pages without
+in the alert metric, so wiring this would add duplicate and false pages without
 adding detection. Keep it as context: it is published only as the `stream_errors`
 attribute of `sensor.camera_flap_rate`, on no card and not in its summary. Revisit
 only if an outage ever shows up here first.
 
 - `camera_flap_alert` / `camera_flap_recovered` / `camera_flap_down` — the
   stream-fault monitor (see `docs/operations.md` §6): pages on a sustained
-  per-camera **recording-error** rate, dismisses once both of its tiers are clear, and pages
-  separately if the monitor itself sits in an error state for an hour
-  (dead-man's switch for the monitor itself; a snapshot-watchdog death does
-  not trip it - the window is measured from log timestamps, and `cam_vision.py`
-  requests the snapshots itself once `cam_health.py`'s shared frames go stale -
-  and `camera_health_monitor_down` covers that). The rate runs over up to 6 h of recording errors held in
+  per-camera **recording-failure** rate (recording errors, plus lost clips:
+  clips the hub closed with TIMEOUT that logged no recording error), dismisses
+  once both of its tiers are clear, and pages separately if the monitor itself
+  sits in an error state for an hour (dead-man's switch for the monitor itself;
+  a snapshot-watchdog death does not trip it - the window is measured from log
+  timestamps, and `cam_vision.py` requests the snapshots itself once
+  `cam_health.py`'s shared frames go stale - and `camera_health_monitor_down`
+  covers that). The rate runs over up to 6 h of recording failures held in
   `/config/.cam_flap_rec_state.json`, not over the 60,000-line slice (`span_min`), which shrinks to about
   85 min at the evening peak. `window_min` is the span that record has observed: 360 once full; a new
-  record, or one after a gap in the polls the slice does not bridge, restarts at the slice and grows back
-  to 360. The rate falls off over up to 6 h after a burst. Also carries a tripwire on UNDECRYPTABLE cloud push
+  record, one after a gap in the polls the slice does not bridge, or one with no lost-clip verdicts
+  (written by a `cam_flap.py` older than 2026-12-06, as after a rollback) restarts at the slice and grows
+  back to 360; a slice that reaches back 6 h loses nothing by it. The rate falls off over up to 6 h
+  after a burst. Also carries a tripwire on UNDECRYPTABLE cloud push
   messages (`push_undecryptable`). The push receiver either drops a message it
   cannot decrypt and logs one line (`Message dropped as it could not be
   decrypted: <reason>`, e.g. a missing crypto-key) or rethrows the error as a
@@ -574,9 +578,14 @@ only if an outage ever shows up here first.
   camera's last sent fragment, or an `unspecified size` / `exit code: 234` ffmpeg
   line tagged with the camera while its session is up (the same lines from a
   snapshot racing a healthy teardown are not counted); `video_stall_times` lists
-  the latest 20 episodes and the summary names stalls only when present. Stalls
-  are informational and do not page: each stalled recording also ends in a
-  `motion recording error`, which already is the paging metric.
+  the latest 20 episodes and the summary names stalls only when present. The
+  episode count does not page; the clips the hub closed with TIMEOUT (code 6)
+  do. Each counts once among its camera's recording failures: through its
+  `motion recording error` if it logged one, else by itself. Of the 167 such
+  clips on 2026-10-30..12-04, 151 logged no error. `counts` and `rates` hold
+  the recording failures (the unit is `errors/h`), `recording_errors` the
+  error lines alone, and the summary names the TIMEOUT clips with no error
+  when there are any.
   **A second camera, and the start.** `binary_sensor.cameras_flapping` is on while
   any camera flaps, so a camera that starts flapping while another already is
   moves no edge: `cam_flap.py` publishes `flapping_late` (state in
@@ -1102,10 +1111,12 @@ days of an earlier loss of the same camera (see "Clearing is evidence-based").
 **Clearing is evidence-based.** While a camera is flagged, the span that
 convicted it is excluded from its reference, so the reference stays what it was
 at entry. The flag clears only when the entry partner, judged against its frozen entry
-bound (another tested partner against its own bound when the entry partner
-cannot re-test), shows `k_R/n_R >= 0.5 x lb` **and** that many co-fires would
-be improbable if the loss were still present (`P(X >= k_R | n_R, 0.33 x lb) <
-0.01`), continuously for 6 hours. There is no time-based exit: a continued 90 %
+references (another tested partner against its own when the entry partner
+cannot re-test), shows `k_R/n_R >= 0.5 x ref` **and** that many co-fires would
+be improbable if the loss were still present (`P(X >= k_R | n_R, 0.33 x ref) <
+0.01`), with no day or night band clearly still missing (see "Clean reference"
+and "Day and night" below), continuously for 6 hours. `ref` is the larger of
+`lb` and the clean reference. There is no time-based exit: a continued 90 %
 loss replayed 40 days forward stays flagged (an earlier form that let the loss
 become its own reference cleared it after about 17 days). A flagged camera that
 goes stale leaves the set (staleness and its proof outrank this test) but its
@@ -1132,6 +1143,60 @@ needs, for the one co-fire a day the camera still held, above the 57-82 its two
 busiest partners logged per 48 h. Keeping closed spans out in general was
 tried and rejected: it pulled later references back into an older activity
 regime and raised a 23-day flag in a healthy period.
+
+**Clean reference.** A reference that still holds an earlier loss lowers the
+exit bar too: an exit judged against `lb` 0.2005 (the case under "Power is
+published") would clear a camera with as few as 10 co-fires in 60 partner
+clusters, 17 % against 41 % healthy. The exit is therefore judged against
+`ref = max(lb, lb_clean)`. `lb_clean` is the best 95 % lower bound among the
+reference's 7-day windows (one a day, laid out in observed time, each meeting
+the eligibility floors) that end in the reference's last 4 observed days and
+whose bound is above the 95 % upper bound of the rest of the reference: the
+rest must run demonstrably lower, so the window shows a reference diluted by a
+loss rather than its luckiest week. Without such a window `ref = lb`. It is
+frozen with the entry in `entry.clean`. A flag entered by a `partial_loss.py`
+older than 2026-12-06 gets it on its first poll, and a stored clean reference
+without day and night counts (computed while `sun.sun`'s rows were not read)
+gets them on the first poll that has those rows; both are computed from the
+same reference, and any recovery span already running restarts. For the case
+above that is 0.368 (109 of 255 clusters, the week ending 2 observed days
+before the reference's end; the rest 114 of 734, upper bound 0.183), and the
+smallest clearing count becomes 11/40, 15/60, 16/70 or 18/80 instead of 8/40,
+10/60, 11/70 or 12/80. Older windows do not count: taking the best week of the
+whole reference, a flag forced on 09-01 used a week from before its partner's
+activity dropped (0.765) and held a camera at its current normal for 518 h
+instead of 6.5 h. The entry test does not use the clean reference: replayed
+over the real history (2026-10-02..12-04) every entry is unchanged, and the
+09-29..11-11 loss clears an hour later than under the exit against `lb` alone
+(11-13 07:30Z instead of 06:30Z). `partial_detail.cams.<camera>.exit_test`
+publishes `lb`, `lb_clean` and `ref`.
+
+**Day and night.** With `sun.sun`'s recorder rows (below the horizon is night),
+a recovery by day only is held while the missing band can be judged. The
+partner clusters of the reference (the clean window when it sets `ref`) and of
+the 48 h window are split into day and night. A band is judged when its
+reference meets the eligibility floors and its window holds at least 5 partner
+clusters; it keeps the flag while its co-fires are improbably few for a band
+back at half that band's own bound (`P(X <= k | n, 0.5 x lb_band) < 0.20`). At
+the night bound of the case above (0.348) that reads a band as missing only on
+9 or more partner clusters, so a night-only loss seen through a quiet partner
+can pass. The check asks whether a band is still missing, not whether it has
+recovered on its own: early in a genuine recovery the 48 h window's night still
+holds a night of the loss. Replayed from 15 real polls of 2026-12-02..12-04
+with healthy days of 11-12..11-25 appended: with the camera's night co-fires
+removed (25-27 % overall, 39-42 % by day), the exit against `lb` alone cleared
+all 30 futures within 11.5-37 h, the clean reference alone within 27.5-63 h,
+and with the day/night check none in 10 days (3 of 30 when 2 % of night onsets
+were kept, after 83.5-229.5 h); a full recovery (39-43 %) cleared within
+18.5-35 h, at most 2 h after the clean reference alone and 2-15.5 h after the
+exit against `lb` alone. `exit_test` carries `day` and `night` (k/n) with their
+bounds, or `bands` saying why the check is off; without `sun.sun`'s rows the
+check is off and `partial_detail.night_error` says why. Replayed from the last
+of those polls, a camera back at about half its healthy rate (each onset kept
+with probability 0.5, 20-25 %) sits at the 0.5 bar and cleared in 12 of 12
+runs, at 46-216.5 h (against `lb` alone, 26.5-56 h); one back at about 30 % of
+its motion in every hour cleared in 4 of 32 futures within 10 days (against
+`lb` alone, 31 of 32).
 
 **Evidence times.** For a camera that is flagged or in a hit run - and only
 then, so the payload stays bounded - `partial_detail.cams.<camera>` carries
@@ -1170,7 +1235,9 @@ kept) whenever the whole payload would pass 12,000 bytes (15,360 bytes, the
 every list empty), and `partial_detail.evidence_cap` then records the cap
 (absent when nothing was trimmed). Replayed every 6 hours over 56 days of
 recorder history, the whole attribute set peaked at 8.1 KB and nothing was
-trimmed; nine cameras flagged at the full cap would come to 14.4 KB untrimmed.
+trimmed; nine cameras flagged at the full cap would come to 14.4 KB untrimmed
+(both from 2026-10-03, before a flagged camera's entry carried
+`entry.clean`, about 90 B more, and its `exit_test` the clean and band keys).
 
 **Measured over the recorder** (3,459 polls over 76 days, every real recorder
 hole masked): a camera that kept firing but dropped to 3 co-fires in 77 of its

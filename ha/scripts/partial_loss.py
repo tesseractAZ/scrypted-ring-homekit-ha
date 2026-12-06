@@ -84,12 +84,109 @@ is where the lower lb lifts the partner clusters a 48 h window needs above
 what the busiest partners log: one co-fire a day stayed in the window, and at
 lb 0.2005 and m = 2 a window convicts 0, 1 or 2 co-fires only with >= 65, 79
 or 90 partner clusters; the two busiest logged 57-82 per 48 h. The flag clears
-ONLY when the entry partner (judged against its own frozen entry bound;
-another tested partner against ITS own bound when the entry partner cannot
-re-test) shows k_R/n_R >= RECOVERED_RATIO x lb AND that many co-fires would be
-improbable if the loss were still there: P(X >= k_R | n_R, EFFECT*lb) <
-ALPHA_EXIT. That evidence must hold, with no hit, for EXIT_SPAN_S. There is no
-time-based exit: the earlier design cleared a persistent loss as "absorbed"
+ONLY when the entry partner (judged against its own frozen entry references;
+another tested partner against ITS own when the entry partner cannot re-test)
+shows k_R/n_R >= RECOVERED_RATIO x ref AND that many co-fires would be
+improbable if the loss were still there: P(X >= k_R | n_R, EFFECT*ref) <
+ALPHA_EXIT, where ref = max(lb, lb_clean); and, with the caller's NIGHT input,
+no judged day/night band is clearly still missing. That evidence must hold,
+with no hit, for EXIT_SPAN_S. The ENTRY test never reads lb_clean or the bands.
+
+  CLEAN REFERENCE. lb over the whole baseline can hold a cleared loss (above:
+  0.2005 against 0.371), and an exit judged against it clears a camera still
+  missing most of its motion: at 0.2005 the smallest co-fire count that clears
+  is 8/40, 10/60, 11/70, 12/80 (15-20 %, against 41.3 % healthy). lb_clean is
+  the best Wilson lower bound among the baseline's CLEAN_D-day sub-windows, one
+  every CLEAN_STEP_D days, laid out in OBSERVED time (the baseline's own
+  exclusions - silences, host gaps, the open flag span - taken out, so no
+  sub-window straddles one), that END in the baseline's last CLEAN_RECENT_D
+  observed days, meet the eligibility floors, and pass the DILUTION GATE: the
+  window's lb is above the Wilson upper bound of the rest of the baseline, so
+  the rest is demonstrably lower (it holds a loss) and the window is not just
+  the luckiest of several. With the gate a clean bound is always above lb
+  (none below it in 184,322 random gate-passing cases), so it sets ref when it
+  exists; without a qualifying window there is none and ref = lb, as before.
+  RECENT ONLY because the reference is the camera's CURRENT regime: the windows
+  reach back far enough to end before a loss that began up to CLEAN_RECENT_D
+  days before the baseline's end (the 11-29 flag's began ~2 days before it),
+  not to the best week of an older regime. Taking the best of ALL the
+  baseline's windows was replayed and rejected: a flag forced on 09-01 got
+  0.765 from 08-03..08-06, before its partner's activity fell from ~60 to
+  ~10-25 clusters a day, and held a camera at its current normal 518 h
+  (deployed rule: 6.5 h); a low-volume partner's thin week (18/28 against
+  50/96 overall) held a healthy camera 68 h longer; one unusual high week held
+  a genuine recovery to the end of a synthetic run. It is frozen at entry with
+  its counts (entry["clean"]) and never recomputed while usable (after ~33
+  observed days the lookback horizon would cut its baseline); a flag entered
+  without it (by an earlier version) gets it on its first poll, from the same
+  baseline - the open flag span keeps that baseline what it was at entry, and
+  the replay gives the same value either way - and any recovery span the
+  earlier version had started is restarted under it (ok_from reset). Measured
+  on the flag open since 11-29: lb_clean 0.3682 (109/255, 11-18..11-25, the
+  window ending 2 observed days before the baseline's end; the rest 114/734,
+  upper bound 0.183), so the smallest clearing count becomes 11/40, 15/60,
+  16/70, 18/80 (22-28 %). Replayed over the real history (10-02..12-04 polls)
+  every entry is unchanged and the 09-29..11-11 loss clears 1 h after the
+  deployed rule did (11-13, 20/74 against lb_clean 0.342). A persisted-spans
+  alternative (closed flag spans kept out of the exit's own baseline) was
+  replayed too and rejected: the open flag has no recorded span of its earlier
+  loss, so on the live state it gave 0.2148.
+
+  DAY AND NIGHT. With NIGHT (sun.sun below the horizon, oldest change first),
+  the reference's partner clusters (the clean sub-window when it sets ref, else
+  the whole baseline) and the recent window's are split by cluster start; a
+  band is JUDGED when its reference meets the eligibility floors and the recent
+  window holds >= BAND_MIN_N partner clusters in it. A judged band holds the
+  flag only while its co-fires are improbably FEW for a band back at
+  RECOVERED_RATIO x its own lb: P(X <= k | n, RECOVERED_RATIO x lb_band) <
+  BAND_ALPHA. It asks whether the band is still missing, not whether it has
+  proved its own recovery (the whole window does that): early in a genuine
+  recovery the 48 h window's night band still holds a loss night, and healthy
+  nights alone ran 18-62 %. Without NIGHT (or with a malformed one, or no band
+  reference) the check is off and exit_test says so. Measured from 15 real
+  polls (12-02 12Z..12-04 03Z every 3 h, and the last), each with the deployed
+  module's state at that poll, with real healthy days (11-12..11-25) appended
+  shifted by whole days and the flagged camera thinned: a full recovery (40
+  futures, 6 days) cleared in all 40 at 18.5-35 h, 0-2 h after the clean
+  reference alone (later in 4); a stricter band rule (each band's k/n >= half
+  its lb) held 12 of them longer, 7 by over 6 h, up to 25 h, because a 48 h
+  window that still holds a loss night shows 3/24 or 4/26 by night. Back by day
+  only (night onsets all dropped; 30 futures, 10 days) the deployed rule
+  cleared all 30 at 11.5-37 h, the clean reference alone all 30 at 27.5-63 h,
+  with the bands none; with 2 % of night onsets kept, 3 of 30 at 83.5-229.5 h.
+  BAND_ALPHA 0.01-0.30 was replayed: 0.20 is the largest that held no full
+  recovery more than 2 h past the clean reference alone (0.30: 5.5 h); 0.10
+  cleared 6 of those 30 at 60.5-223.5 h, 0.01 all 30. From the last real poll
+  only (4 source windows, 10 days; by day only = 2 % of night onsets kept, 3
+  seeds a window): back by day only, the deployed rule cleared 12 of 12 runs at
+  19.5-44.5 h, the clean reference alone 12 at 43.5-70.5 h, with the bands
+  none; a full recovery cleared at 27-40.5 h against the deployed 16.5-30.5 h,
+  as without the bands.
+
+  NARROWED VIEW. A camera back at about 30 % of its onsets in every hour (each
+  kept with p 0.3; 9-18 % co-fire over the 10 days against a 41 % healthy rate)
+  is cleared when a 48 h window happens to run at the 18.4 % bar. From the last
+  real poll, 32 futures (4 source windows x 8 seeds), 10 days: the deployed
+  rule cleared 31 of 32 (at 29-216 h), the candidate 4 of 32 (at 52-209 h; the
+  clean reference alone the same 4, one of them 2.5 h sooner). With 12 thinning
+  draws of the same 4 windows the candidate cleared 1 of 12 (198.5 h), the
+  deployed rule all 12 (32-220 h).
+
+  WHAT "RECOVERED" STILL ADMITS. RECOVERED_RATIO x ref is about 45 % of a
+  healthy point rate (0.5 x 0.368 = 0.184 against 41.3 %), so a camera back at
+  about half its healthy co-fire rate sits at the bar by design and clears on a
+  favourable 48 h window (each onset kept with p 0.5, 20-25 %: 12 of 12 runs,
+  at 46-216.5 h; the deployed rule 26.5-56 h). Judging the exit as "improbable
+  if still at half its reference" held 11 of the 12 but put the bar within
+  noise of a camera's normal whenever ref is even modestly high, and nothing
+  else ends a flag: the 09-01 forced flag cleared at 418 h instead of 6.5 h,
+  an unusual-week fleet never (one seed of three), a flag set on a healthy
+  camera whose entry partner logs ~9 clusters per 48 h at 196.5 h instead of
+  115 h. RECOVERED_RATIO 0.67 still cleared 10 of the 12. A 24 h exit window
+  cleared full recoveries sooner (20.5-31 h) but took 60.5 h on the 09-01 flag
+  and 173 h on the low-volume one (fewer clusters). None was adopted.
+
+There is no time-based exit: the earlier design cleared a persistent loss as "absorbed"
 after ~2-3 weeks once the loss had become its own baseline (a continued 90 %
 loss of the camera above would have cleared ~10-18 and been invisible to every
 monitor after). A camera that stays low stays flagged; the caller's
@@ -155,6 +252,12 @@ EFFECT_NEAR = 0.5         # ...must also show recent <= this x its rate
 OWN_DROP = 0.67           # T's own cluster rate, recent / baseline, must be <= this
 RECOVERED_RATIO = 0.5     # recovery: recent rate >= this x the reference lb
 PARTNER_RETURN_H = 48.0   # a partner back from its own stale silence sits out this long
+CLEAN_D = 7.0             # exit reference: sub-windows of the baseline this long...
+CLEAN_STEP_D = 1.0        # ...one every this many days...
+CLEAN_RECENT_D = 4.0      # ...ending in the baseline's last this many observed days...
+CLEAN_GATE = True         # ...whose lb beats the rest of the baseline's upper bound
+BAND_MIN_N = 5            # a day/night band is judged on this many recent partner clusters...
+BAND_ALPHA = 0.20         # ...and holds the flag only when its co-fires are this improbable at half its lb
 
 PARAMS = dict(RECENT_H=RECENT_H, BASE_D=BASE_D, MAX_LOOKBACK_D=MAX_LOOKBACK_D,
               MIN_RECENT=MIN_RECENT, CHATTY_X=CHATTY_X, ALPHA=ALPHA, EFFECT=EFFECT,
@@ -163,7 +266,9 @@ PARAMS = dict(RECENT_H=RECENT_H, BASE_D=BASE_D, MAX_LOOKBACK_D=MAX_LOOKBACK_D,
               POLL_JITTER_S=POLL_JITTER_S, ALPHA_EXIT=ALPHA_EXIT,
               RECOVERED_RATIO=RECOVERED_RATIO, OWN_DROP=OWN_DROP,
               NEAR_D=NEAR_D, MIN_NEAR=MIN_NEAR, EFFECT_NEAR=EFFECT_NEAR,
-              PARTNER_RETURN_H=PARTNER_RETURN_H)
+              PARTNER_RETURN_H=PARTNER_RETURN_H, CLEAN_D=CLEAN_D,
+              CLEAN_STEP_D=CLEAN_STEP_D, CLEAN_RECENT_D=CLEAN_RECENT_D,
+              CLEAN_GATE=CLEAN_GATE, BAND_MIN_N=BAND_MIN_N, BAND_ALPHA=BAND_ALPHA)
 
 # Evidence times per list (own_recent, cofire_recent): 24 + 24 epoch ints are
 # ~0.6 KB per camera, published only for a flagged or hit-run camera.
@@ -173,6 +278,9 @@ EVIDENCE_MAX = 24
 # drift from the co-firing test it reuses: the cluster linkage, the three
 # eligibility floors, the Wilson bound and every camera's staleness window.
 SHARED_KEYS = ("LINK_S", "MIN_PRE", "MIN_HITS", "MIN_RATE", "STALE_HOURS", "wilson")
+# Optional, also in `shared`: NIGHT = [[ts, night], ...], the sun's state changes
+# (night = below the horizon), oldest first. Without it (or when malformed) the
+# exit's day/night check is off and exit_test says so; nothing else uses it.
 
 
 def lookback_s(p=None):
@@ -294,6 +402,152 @@ def _evidence(cam, own_ts, cl, start, link, partner):
             "cofire_recent_n": len(co)}
 
 
+def _night_of(v):
+    """The caller's optional NIGHT input ([[ts, night], ...], oldest first) ->
+    a function t -> "night" | "day" | None (None before the first change), or
+    None when the input is absent or malformed (one bad row voids it all: a band
+    assigned from half a list would be worse than no band check)."""
+    if not isinstance(v, (list, tuple)) or not v:
+        return None
+    ts, fl = [], []
+    for row in v:
+        if not isinstance(row, (list, tuple)) or len(row) != 2 \
+                or _num(row[0]) is None or not isinstance(row[1], bool):
+            return None
+        if ts and _num(row[0]) < ts[-1]:
+            return None
+        ts.append(_num(row[0]))
+        fl.append(row[1])
+
+    def band(t):
+        i = bisect.bisect_right(ts, t) - 1
+        return None if i < 0 else ("night" if fl[i] else "day")
+    return band
+
+
+def _bands(pts):
+    """[(x, cofire, band)] -> {"day": [k, n], "night": [k, n]}."""
+    out = {"day": [0, 0], "night": [0, 0]}
+    for _, c, b in pts:
+        if b in out:
+            out[b][0] += c
+            out[b][1] += 1
+    return out
+
+
+def _clean_ref(cl, T, q, b_start, b_end, excl, excl_b, flag_spans, shared, P, band_of,
+               lb_ref):
+    """The exit's CLEAN REFERENCE for target T and partner q: the best Wilson lb
+    over sub-windows CLEAN_D long, one every CLEAN_STEP_D, of the baseline the
+    main loop counts (the same clusters: from b_start, before b_end, outside the
+    open flag span, T's clusters kept in unobserved time), laid out in OBSERVED
+    time (excl_b taken out), so a sub-window never straddles a silence, a hole or
+    the open flag span. A sub-window counts only when it ENDS in the baseline's
+    last CLEAN_RECENT_D observed days, meets the eligibility floors (MIN_PRE
+    clusters, MIN_HITS co-fires) and passes the dilution gate (its lb above the
+    Wilson upper bound of the baseline's other clusters). Returns {"lb", "base": [k, n],
+    "day": [k, n], "night": [k, n]}: lb/base None when no sub-window qualifies
+    or the baseline is shorter than CLEAN_D; day/night are the band counts of
+    the reference the exit is judged against (the best sub-window when its lb
+    beats lb_ref, else the whole baseline), None without a NIGHT input."""
+    W = float(P["CLEAN_D"]) * 86400.0
+    step = max(3600.0, float(P["CLEAN_STEP_D"]) * 86400.0)
+    recent = float(P["CLEAN_RECENT_D"]) * 86400.0
+    span = (b_end - b_start) - _measure(excl_b, b_start, b_end)
+    pts = []
+    for a, _, s in cl:
+        if a < b_start or a >= b_end or q not in s or _inside(flag_spans, a):
+            continue
+        if T not in s and _inside(excl, a):
+            continue
+        pts.append(((a - b_start) - _measure(excl_b, b_start, a), T in s,
+                    band_of(a) if band_of else None))
+    best = None
+    if W > 0.0 and span >= W:
+        xs = [x for x, _, _ in pts]
+        ends = [span - i * step for i in range(int((span - W) // step) + 1)
+                if i * step <= recent + 1e-6]
+        if ends[-1] - W > 1e-6 and span - W <= recent + 1e-6:
+            ends.append(W)              # the window that starts at the baseline's start
+        wilson = shared["wilson"]
+        k_all, n_all = sum(1 for _, c, _ in pts if c), len(pts)
+        for e in ends:
+            lo, hi = bisect.bisect_left(xs, e - W), bisect.bisect_left(xs, e)
+            n = hi - lo
+            k = sum(1 for _, c, _ in pts[lo:hi] if c)
+            if n < shared["MIN_PRE"] or k < shared["MIN_HITS"]:
+                continue
+            lb = wilson(k, n)
+            # The rest of the baseline must be demonstrably LOWER (its Wilson upper
+            # bound, 1 - lb of the complement, below this window's lb): only then
+            # does the window show a reference diluted by a loss rather than noise.
+            if P["CLEAN_GATE"] and lb <= 1.0 - wilson((n_all - n) - (k_all - k), n_all - n):
+                continue
+            if best is None or lb > best[0]:
+                best = (lb, k, n, lo, hi)
+    out = {"lb": round(best[0], 4) if best else None,
+           "base": [best[1], best[2]] if best else None, "day": None, "night": None}
+    if band_of:
+        use = pts[best[3]:best[4]] if best and round(best[0], 4) > lb_ref else pts
+        out.update(_bands(use))
+    return out
+
+
+def _clean_ok(c, need_bands):
+    """A stored clean reference is usable as it is (else it is recomputed)."""
+    if not isinstance(c, dict) or "lb" not in c:
+        return False
+    lb = c["lb"]
+    if lb is not None and not (_num(lb) is not None and 0.0 < _num(lb) < 1.0):
+        return False
+    for b in ("day", "night"):
+        v = c.get(b)
+        if v is None:
+            if need_bands:
+                return False
+            continue
+        if not (isinstance(v, list) and len(v) == 2 and all(
+                isinstance(x, int) and not isinstance(x, bool) and x >= 0 for x in v)
+                and v[0] <= v[1]):
+            return False
+    return True
+
+
+def _recent_bands(cl, T, q, start, excl, band_of):
+    """Partner q's recent clusters (from `start` on) split by band, counted as the
+    main loop counts k_R / n_R; clusters before the first NIGHT row are left out."""
+    pts = [(0.0, T in s, band_of(a)) for a, _, s in cl
+           if a >= start and q in s and not (T not in s and _inside(excl, a))]
+    return _bands(pts)
+
+
+def _band_check(ref, rec, shared, P):
+    """Day/night recovery check. ref / rec: {"day": [k, n], "night": [k, n]}
+    (reference, recent window). A band is JUDGED when its reference meets the
+    eligibility floors (the camera demonstrably co-fires with this partner in
+    it) and the recent window holds BAND_MIN_N partner clusters in it. A judged
+    band FAILS only when its recent co-fires are improbably few for a band back
+    at RECOVERED_RATIO x its own reference lb: P(X <= k | n, RECOVERED_RATIO x
+    lb_band) < BAND_ALPHA. It asks whether that band is still missing, not
+    whether it has proved its recovery on its own (the whole window does that):
+    a band's 48 h share also holds loss-time clusters early in a recovery and
+    healthy nights alone ran 18-62 %. -> (ok, info)."""
+    if not ref or not rec or ref.get("day") is None or ref.get("night") is None:
+        return True, None
+    ok, info = True, {}
+    for b in ("day", "night"):
+        kr, nr = ref[b]
+        k, n = rec[b]
+        lbb = shared["wilson"](kr, nr)
+        judged = (nr >= shared["MIN_PRE"] and kr >= shared["MIN_HITS"]
+                  and lbb >= shared["MIN_RATE"] and n >= P["BAND_MIN_N"])
+        if judged and binom_cdf(k, n, P["RECOVERED_RATIO"] * lbb) < P["BAND_ALPHA"]:
+            ok = False
+        info[b] = "%d/%d%s" % (k, n, "" if judged else " (not judged)")
+        info[b + "_lb"] = round(lbb, 3)
+    return ok, info
+
+
 def _fmt_p(x):
     return float("%.2g" % x)
 
@@ -352,7 +606,8 @@ def evaluate(events, now, state=None, cams=None, stale_now=None, gaps=(), shared
                if None it is derived here from the same windows
     gaps       [(a, b)] recorder holes (no rows for any entity): unobserved
     shared     REQUIRED: {LINK_S, MIN_PRE, MIN_HITS, MIN_RATE, STALE_HOURS
-               {cam: h}, wilson} from cam_motion (see SHARED_KEYS)
+               {cam: h}, wilson} from cam_motion (see SHARED_KEYS); optional
+               NIGHT [[ts, night], ...] for the exit's day/night check
     p          parameter overrides (calibration only)
 
     Returns (result, new_state). result = {"flagged": [...], "detail": {...},
@@ -370,6 +625,7 @@ def evaluate(events, now, state=None, cams=None, stale_now=None, gaps=(), shared
     horizon = now - R - float(P["MAX_LOOKBACK_D"]) * 86400.0
     link = float(shared["LINK_S"])
     wilson = shared["wilson"]
+    band_of = _night_of(shared.get("NIGHT"))
     ev = sorted((float(t), c) for t, c in events if horizon - link <= float(t) <= now)
     cams = list(cams) if cams else sorted({c for _, c in ev})
     windows = _windows(shared, cams)
@@ -514,25 +770,60 @@ def evaluate(events, now, state=None, cams=None, stale_now=None, gaps=(), shared
                              "recent": [b0["k_r"], b0["n_r"]],
                              "p": _fmt_p(b0["tail"] * m),
                              "rate_h": round(b0["rate_h"], 4)}
+                    # The exit's reference, frozen with the entry bound (see CLEAN
+                    # REFERENCE): the conviction itself never reads it.
+                    entry["clean"] = _clean_ref(cl, T, b0["partner"], b_start, b_end, excl,
+                                                excl_b, flag_spans, shared, P, band_of,
+                                                entry["lb"])
                     transitions.append({"cam": T, "kind": "enter", "reason": "hit",
                                         "partner": b0["partner"]})
             else:
                 hit_from = None
         else:
+            # A flag entered without a clean reference (by an earlier version of
+            # this module) gets one now, from the baseline it is judged against
+            # while flagged: the same 27 days before since - RECENT_H as at entry
+            # (the open flag span is out of it), shorter only once the lookback
+            # horizon cuts into it. So does one without day/night counts once the
+            # caller passes NIGHT.
+            if not _clean_ok(entry.get("clean"), band_of is not None):
+                entry = dict(entry)
+                entry["clean"] = _clean_ref(cl, T, entry["partner"], b_start, b_end, excl,
+                                            excl_b, flag_spans, shared, P, band_of,
+                                            float(entry["lb"]))
+                # A new reference is a new bar: recovery evidence gathered under the
+                # old one (an earlier version's, or one without the bands) does not
+                # count toward EXIT_SPAN_S under it.
+                ok_from = None
             # Who may judge a recovery: the entry partner against its FROZEN entry
-            # bound when it can re-test this poll; otherwise each other tested
-            # partner against its OWN bound.
+            # references when it can re-test this poll; otherwise each other tested
+            # partner against its OWN. Either way the bar is the LARGER of the
+            # partner's bound over the whole baseline and its clean reference.
             ep, lb_e, rh_e = entry["partner"], float(entry["lb"]), _num(entry.get("rate_h"))
             n_re, k_re = nR.get(ep, 0), kR.get(ep, 0)
             chatty_e = rh_e is not None and rh_e > 0 and (n_re / rec_h) > P["CHATTY_X"] * rh_e
             if n_re >= P["MIN_RECENT"] and not chatty_e and ep not in returning:
-                judges = [(ep, k_re, n_re, lb_e)]
+                ce = entry["clean"]
+                judges = [{"partner": ep, "k": k_re, "n": n_re, "lb": lb_e, "clean": ce["lb"],
+                           "bands": ce}]
             else:
-                judges = [(x["partner"], x["k_r"], x["n_r"], x["lb"]) for x in tests
-                          if x["partner"] != ep]
+                judges = []
+                for x in tests:
+                    if x["partner"] == ep:
+                        continue
+                    c = _clean_ref(cl, T, x["partner"], b_start, b_end, excl, excl_b,
+                                   flag_spans, shared, P, band_of, round(x["lb"], 4))
+                    judges.append({"partner": x["partner"], "k": x["k_r"], "n": x["n_r"],
+                                   "lb": x["lb"], "clean": c["lb"], "bands": c})
+            for j in judges:
+                j["ref"] = j["lb"] if j["clean"] is None else max(j["lb"], float(j["clean"]))
+                rec_b = (_recent_bands(cl, T, j["partner"], now - R, excl, band_of)
+                         if band_of else None)
+                j["bands_ok"], j["band_info"] = _band_check(j["bands"], rec_b, shared, P)
             recov = [j for j in judges
-                     if j[1] / float(j[2]) >= P["RECOVERED_RATIO"] * j[3]
-                     and binom_sf(j[1], j[2], P["EFFECT"] * j[3]) < P["ALPHA_EXIT"]]
+                     if j["k"] / float(j["n"]) >= P["RECOVERED_RATIO"] * j["ref"]
+                     and binom_sf(j["k"], j["n"], P["EFFECT"] * j["ref"]) < P["ALPHA_EXIT"]
+                     and j["bands_ok"]]
             if hit or not recov:
                 ok_from = None
             else:
@@ -540,8 +831,15 @@ def evaluate(events, now, state=None, cams=None, stale_now=None, gaps=(), shared
             held_from = None if judges else (now if held_from is None else held_from)
             if judges:
                 j = recov[0] if recov else judges[0]
-                exit_info = {"partner": j[0], "recent": "%d/%d" % (j[1], j[2]),
-                             "lb": round(j[3], 3)}
+                exit_info = {"partner": j["partner"], "recent": "%d/%d" % (j["k"], j["n"]),
+                             "lb": round(j["lb"], 3),
+                             "lb_clean": None if j["clean"] is None else round(j["clean"], 3),
+                             "ref": round(j["ref"], 3)}
+                if j["band_info"]:
+                    exit_info.update(j["band_info"])
+                else:
+                    exit_info["bands"] = ("off: no day/night input" if band_of is None
+                                          else "off: no band reference")
             if dormant:
                 # Back from a stale spell: not flagged. A fresh hit span re-enters
                 # with the SAME since (no second page, an ack still matches);
@@ -556,8 +854,11 @@ def evaluate(events, now, state=None, cams=None, stale_now=None, gaps=(), shared
                 j = recov[0]
                 if not dormant:
                     transitions.append({"cam": T, "kind": "exit", "reason": "recovered",
-                                        "partner": j[0], "recent": "%d/%d" % (j[1], j[2]),
-                                        "lb": round(j[3], 3)})
+                                        "partner": j["partner"],
+                                        "recent": "%d/%d" % (j["k"], j["n"]),
+                                        "lb": round(j["lb"], 3),
+                                        "lb_clean": exit_info["lb_clean"],
+                                        "ref": exit_info["ref"]})
                 since, entry, ok_from, held_from, hit_from = None, None, None, None, None
                 dormant = False
         new_state[T] = {"hit_from": hit_from, "since": since, "entry": entry,

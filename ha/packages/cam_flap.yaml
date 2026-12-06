@@ -1,11 +1,14 @@
 # Camera stream-fault monitor (v2). REPLACES the v1 prebuffer-restart counter,
 # which silently died when prebuffer was disabled fleet-wide: it counted a log
 # string that stopped occurring, so it read 0.0 = "no faults" when it actually
-# meant "not measuring". v2 counts per-camera HKSV recording ERRORS (the
-# user-facing harm - a lost or truncated clip) plus fleet-wide stream faults,
+# meant "not measuring". v2 counts per-camera HKSV recording FAILURES (the
+# user-facing harm - a lost or truncated clip: a recording error, or since
+# 2026-12-06 a clip the hub closed with TIMEOUT that logged none) plus
+# fleet-wide stream faults,
 # and measures its window from real log timestamps rather than inferring it
 # from probe cadence. Entity ids are unchanged so existing automations keep
-# working, but the metric now means recording errors/hour, not restarts/hour.
+# working, but the metric now means recording failures/hour, not restarts/hour
+# (the unit string stays "errors/h": changing it raises a statistics repair).
 command_line:
   - sensor:
       name: Camera flap rate
@@ -57,8 +60,9 @@ command_line:
         - closed_timeout
         - closed_cancelled
         - closed_other
-        # mid-session video stalls, once per on-demand session (informational;
-        # not in the paging metric) and their first/last evidence times
+        # mid-session video stalls, once per on-demand session, and their
+        # first/last evidence times. The episode count does not page; the
+        # clips the hub closed with TIMEOUT are in counts (one each)
         - video_stalls
         - video_stall_times
 

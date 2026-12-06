@@ -8,16 +8,21 @@ structurally incapable of firing. It reported "no faults" when it meant
 
   RECORDING FAILURES (per camera, the user-facing harm — a lost/truncated
   HKSV clip):   "[Cam] motion recording error ..."
+                a clip the hub closed with TIMEOUT (code 6, below) that ended
+                WITHOUT that line: the hub gave up on its data (see LOST CLIPS).
+                A clip that did both counts once.
                 "[Cam] motion recording closed (error code: N)"
                 (RESTORED 2026-08-27. It had been retired on the claim that this
                 build "never emits" the parenthetical - that claim was FALSE:
                 25 such lines appeared in a single 23h window, concentrated on
                 one camera whose HKSV clips were arriving effectively empty. A
                 hard-zeroed counter reads as "checked, none found", which is the
-                exact anti-pattern the v2 rewrite existed to remove. It stays OUT
-                of the alert metric - code 3 also covers a benign max-duration
-                cancel - but it is counted, published, and surfaced in the
-                summary so a camera failing this way is visible.)
+                exact anti-pattern the v2 rewrite existed to remove. The lumped
+                count stays OUT of the alert metric - code 3 also covers a
+                benign max-duration cancel - but it is counted, published, and
+                surfaced in the summary so a camera failing this way is visible.
+                Of the codes, only a TIMEOUT enters the metric, as the clip it
+                lost, above.)
                 Error-coded closes are also published split by reason - hub
                 TIMEOUT (6), CANCELLED (3), other - because the lumped count
                 cannot tell a stalled stream from a benign clip end (see HKSV
@@ -26,10 +31,11 @@ structurally incapable of firing. It reported "no faults" when it meant
                 "timeout waiting for data, killing parser session"
                 "rebroadcast error", "rtsp read loop exited",
                 "camera_rsp_timeout", "camera_unexpected_close"
-  VIDEO STALLS  (per camera, informational - NOT in the alert metric): an
-                on-demand session whose video stopped part-way, counted ONCE per
-                session however many lines it printed (see MID-SESSION VIDEO
-                STALLS).
+  VIDEO STALLS  (per camera, informational): an on-demand session whose video
+                stopped part-way, counted ONCE per session however many lines it
+                printed (see MID-SESSION VIDEO STALLS). The episode count does not
+                page; the clips the hub closed with TIMEOUT do, as recording
+                failures above.
 
 Window clock: the log API's ?verbose=true form prefixes real timestamps, so
 the span is measured, not inferred. (v1 estimated it from probe cadence and
@@ -365,10 +371,14 @@ FLAP_HOLD_S = 1200
 # observed; each slice overwrites the part it covers, so an error counts once
 # however many polls see it. When a slice starts past the record's end the time
 # between was not observed, so the record restarts at the slice: the window is
-# then the real observed span and never shorter than the slice. A slice that was
+# then the real observed span and never shorter than the slice. The same holds
+# for a record that holds no lost-clip verdicts (see LOST CLIPS). A slice that was
 # trimmed reached past the cutoff, so it observed the whole window, even if the
 # journal was silent for part of it. The rate therefore falls off over up to 6 h
-# after a burst. Only the recording errors moved. Probes, stream faults and closes
+# after a burst. Only the recording failures moved: the recording errors
+# ("events") and, since 2026-12-06, the clips the hub closed with TIMEOUT that
+# logged none ("stalls", with the record's last recordings in "tail" - see LOST
+# CLIPS), which share the record's span. Probes, stream faults and closes
 # stay on the slice, and so does the push tier on purpose: at 16/h its 5/h bar
 # takes 31 min on a 100-min slice and 112 min on 360, and that page is the early
 # warning for lost motion. The summary names the slice when the two differ.
@@ -490,7 +500,9 @@ PROBE_RE = re.compile(r"public/(\d+)/(?:[a-f0-9]+|<HEX>)/takePicture")
 #                plugin's recording code never raises), so it can only be the
 #                hub's DATA_SEND CLOSE (handleDataSendClose). Measured: all 3 landed
 #                16-17 s after a last fragment, 1-4 fragments into the clip - a
-#                stream that stopped. Every one sat in the stall below.
+#                stream that stopped. Every one sat in the stall below. Each
+#                TIMEOUT clip that logged no recording error counts as a lost
+#                clip (see LOST CLIPS).
 #   5 UNEXPECTED_FAILURE  (filed in closed_other, like every code but 3 and 6)
 #                the plugin's generator threw BEFORE its fragment loop - stream or
 #                ffmpeg setup (camera-recording.ts) - or the hub sent it. The loop
@@ -528,7 +540,11 @@ CLOSE_CANCELLED = 3
 #     clip's fragments run 2.2 s apart (median, 4.8 s at p99), and its one 15.8 s
 #     gap (10-02) drew no close. One that lands after its session's end marker
 #     still belongs to that session - a recording can outlive the session's last
-#     ffmpeg by seconds.
+#     ffmpeg by seconds. (On 10-30..12-04 no TIMEOUT came with its own clip's
+#     video still flowing, yet this camera-wide clock called 7 of 167 flowing -
+#     an older clip's late fragment, or data resuming milliseconds before the
+#     close - so the episode count can miss a stall. LOST CLIPS counts the clips
+#     by the close alone.)
 #   - an "unspecified size" or "exit code: 234" line bracketed with the camera,
 #     WHILE its session is up. After the end marker it is a snapshot racing the
 #     teardown, not a stall: measured 10-03 14:21:02, 0.1 s after a healthy
@@ -557,11 +573,17 @@ CLOSE_CANCELLED = 3
 # 10-01 and 10-02 printed none of these lines; 10-03 holds exactly the one
 # episode.
 #
-# INFORMATIONAL - deliberately NOT in the alert metric. Every stalled recording
-# also ended in a "motion recording error" (3 of 3), which the alert already
-# counts, so paging on stalls too would page twice for the same clips. And one
+# THE EPISODE COUNT IS INFORMATIONAL; THE CLIPS A STALL COSTS ARE NOT. One
 # six-minute episode in three days, which cleared by itself, is no basis for a
-# threshold (see DOOR CONTACTS on inventing a bar from noise).
+# threshold on episodes (see DOOR CONTACTS on inventing a bar from noise), so
+# video_stalls does not page. It was first kept out of the alert entirely on the
+# premise that every stalled recording also ends in a "motion recording error"
+# (3 of 3 on 10-03), which the alert counts. That premise is false: of the 167
+# TIMEOUT closes on 10-30..12-04, 151 closed a clip that never logged one (146 of
+# the 160 that were stall evidence by the rule above), and one camera lost 24-28
+# clips a day that way on 11-13..15 with no page. Each such clip now counts once
+# among its camera's recording failures (see LOST CLIPS), whatever the camera's
+# fragment clock read: that clock is the episode rule's alone.
 STALL_SESSION_START = "WebRTC prebuffer session started"
 STALL_SESSION_END = "WebRTC prebuffer session ended"
 STALL_FFMPEG = ("unspecified size", "exit code: 234")
@@ -576,6 +598,96 @@ STALL_SILENCE_S = 10
 # blank the recorded history of every attribute here, so a camera that stalls in
 # every session must not be able to grow the list without bound.
 STALL_TIMES_MAX = 20
+
+# ---------------------------------------------------------------------------
+# LOST CLIPS (2026-12-06). The alert metric counts lost or truncated clips: each
+# "motion recording error", plus each clip the hub closed with TIMEOUT (6) whose
+# generator never logged one. A clip that did both counts once, through its
+# error. No other close code counts: CANCELLED (3) also ends a healthy clip at its
+# maximum length, and the lumped closed_with_error stays context. The unit is
+# unchanged - one lost or truncated clip - so ALERT_HR, MIN_EVENTS and the 6 h
+# window keep their meaning; a clip the hub gave up on without an error line was
+# simply not seen before. The window record keeps these clips in "stalls" (see
+# FIXED RATE WINDOW); `counts` (and so `rates`) is recording_errors plus them.
+#
+# A TIMEOUT is the hub's own verdict that the clip's data stopped (see HKSV CLOSE
+# REASONS), so the close alone is the evidence; the camera-wide fragment clock of
+# the episode rule above is not used here. Measured on the engine-log archive
+# 2026-10-30..12-04, giving each "motion fragment #N sent" line to the generator
+# whose count it continues, and a line two counts fit to the older generator (4
+# of the 137,679 fragment lines then fit none; 11 if it goes to the open one):
+# 163 of the 167 TIMEOUT closes came 10 s or more after their own clip's last
+# fragment (or its start), and in the other 4 the clip's data resumed 9-20 ms
+# before the close after a 16.0-16.6 s gap (162 read so either way). The
+# camera-wide clock called 7 of the 167 "fragments still flowing": those 4, and 3
+# where an OLDER clip's fragment, sent after its own close, had reset it.
+# Of the 167, 16 logged an error: 13 on one camera, in 4 bursts where the stream
+# stayed dead until the clip's maximum length and the plugin's cleanup threw
+# (151-172 s after the close), and 3 within 2.4 s of it (one 2 ms before it).
+# 151 did not: 110, 32, 7, 1 and 1 on five cameras (the plugin's generator
+# returns without logging when data reaches it after the close).
+# Counting per stall episode instead - an episode only if its camera logged no
+# error within it plus a slack - would count 96 of the 140 episodes with such a
+# close, and drop clips whose camera's error belonged to ANOTHER clip.
+#
+# The lines carry no recording id, so a clip is identified by order. Measured on
+# the same archive (8,594 recordings, 9 cameras):
+#   - "motion recording started" opens the camera's ONE recording stream. With
+#     the 4 recordings an engine restart cut off set aside (they never log a
+#     close or a finish), no start ever found the camera's previous stream still
+#     open, so a close belongs to the camera's latest start.
+#   - An engine restart logs CLIP_RESTART once per camera (126 such lines); each
+#     of the 4 cut-off recordings was still open at its camera's. There the
+#     camera's open recordings are dropped. A later end line of the same camera
+#     came 187 s after one of them started, so age alone (CLIP_LIFE_S, below,
+#     kept as the backstop) would have paired it with the cut-off recording.
+#   - The plugin's fragment generator ends with one "motion recording finished";
+#     when it failed, its "motion recording error" comes first and the finished
+#     line is the camera's very next line, within 1 ms (94 of 94). So an error
+#     ends its generator, and the finished line right after it is the same end.
+#   - Generators overlap (after a TIMEOUT one can wait up to 172 s for data) but
+#     end in the order their recordings started. Paired so, all 223 CANCELLED
+#     closes land exactly 12.0 s after their own generator's end (HAP's close
+#     timeout); of the other 8,366 closes, 8,364 land before their generator's
+#     end and 2 at most 0.14 s after it. That pairing cannot order two generators
+#     that end milliseconds apart, so the order was also checked by fragment
+#     number: of the 44 TIMEOUT clips with no error whose generator ended while a
+#     younger one was open, the fragment line right before that end continues
+#     only the clip's own count in 15, fits both clips in 14 and is no fragment
+#     in 3. In the other 12 it continues the clip's own count or only the
+#     younger's, depending on which clip an earlier line that both counts fitted
+#     is given to. So the numbers fit this order but do not prove it. Nor did any
+#     error come at an older clip's maximum length after a younger clip had
+#     finished - the one order that would count a clip twice here.
+#   - A generator ends within 192 s of its start (measured maximum; the plugin's
+#     clips run at most 180 s, then its pipes close 10 s later).
+#
+# A clip counts as soon as its TIMEOUT close is seen: it is lost either way, and
+# an error that ends its generator later replaces it. At the slice head a
+# generator that started before the slice can still be running, and its end
+# would be read as a later clip's; the longest chain of overlapping generators
+# measured was 372 s (one camera, all four of its bursts). So the recordings are
+# read from the slice's first line, before the 6 h trim (the 60,000-line slice
+# reaches back past the window on most polls, and those lines are the context),
+# and a slice judges only the clips closed at least STALL_GUARD_S after the
+# first line it read; earlier ones keep the verdict REC_STATE holds. A verdict is
+# final only once its poll saw CLIP_LIFE_S past the close (the generator had
+# ended), so the guard never reaches past CLIP_LIFE_S before the record's end.
+# A slice that starts that late - a short journal after missed polls - first
+# reads the record's "tail": the recordings of its last CLIP_TAIL_S, from
+# "tail_from" on. The clips closed in the record's last CLIP_LIFE_S are then
+# judged again with STALL_GUARD_S of context, the error that ends one inside the
+# slice included. A new record, one after a hole, or one written before this
+# change (or by the older script after a rollback) holds no verdicts and no
+# tail, and the slice then judges from its first line. The clips before that
+# line were not judged, so the record's span restarts there too, as after a hole
+# (see FIXED RATE WINDOW): a slice that reached back past the 6 h cutoff loses
+# nothing, and a shorter one starts a shorter window that grows back to 6 h.
+CLIP_RESTART = " prebuffer sessions starting in "   # per camera, at an engine start
+CLIP_LIFE_S = 240      # a generator not ended this long after its start never will
+STALL_GUARD_S = 600    # head context a slice needs to judge a clip's close
+CLIP_TAIL_S = STALL_GUARD_S + CLIP_LIFE_S   # the record's tail: its last recordings
+CLIP_KINDS = ("s", "t", "c", "e", "f", "r")  # clip_events kinds
 
 
 _TS_FMT = "%Y-%m-%d %H:%M:%S"
@@ -964,18 +1076,143 @@ def flapping_late(members, now, path=None):
     return sorted(c for c, t in since.items() if now - t >= FLAP_HOLD_S and t >= ep + FLAP_HOLD_S)
 
 
-def recording_window(events, start, end, path=None):
+def clip_events(lines):
+    """The recording lifecycle lines of a slice as (stamp, camera, kind), in journal
+    order (see LOST CLIPS). kind: "s" started, "t" closed with TIMEOUT, "c" any
+    other close, "e" a recording error, "f" finished, "r" the camera's engine
+    restart. stamp is None on a line that carries none."""
+    out = []
+    for ln in lines:
+        if " motion recording " in ln:
+            if " motion recording started" in ln:
+                kind = "s"
+            elif " motion recording closed" in ln:
+                kind = "t" if close_kind(ln) == "timeout" else "c"
+            elif " motion recording error" in ln:
+                kind = "e"
+            elif " motion recording finished" in ln:
+                kind = "f"
+            else:   # "starting", always the line right before its "started"
+                continue
+        elif CLIP_RESTART in ln:
+            kind = "r"
+        else:
+            continue
+        for label, name in CAMS.items():
+            if ("[%s]" % label) in ln:
+                tsm = TS_RE.match(ln)
+                out.append((tsm.group(1) if tsm else None, name, kind))
+                break
+    return out
+
+
+def judge_clips(evs):
+    """(close stamp, camera) of each clip the hub closed with TIMEOUT whose
+    generator did not end in a recording error, in journal order. evs are
+    clip_events (see LOST CLIPS)."""
+    closed, stream, gens, erred = [], {}, {}, {}
+    for t, cam, kind in evs:
+        if kind == "r":   # an engine restart cut the camera's recordings off
+            stream.pop(cam, None)
+            gens.pop(cam, None)
+            erred.pop(cam, None)
+            continue
+        after_error = erred.pop(cam, False)
+        if kind == "s":
+            clip = {"t": t, "close": None, "err": False}
+            stream[cam] = clip
+            gens.setdefault(cam, []).append(clip)
+        elif kind in ("t", "c"):
+            clip = stream.pop(cam, None)   # a close belongs to the camera's latest start
+            if kind == "t":
+                if clip is None:   # its stream opened before the slice
+                    clip = {"t": t, "close": None, "err": False}
+                    gens.setdefault(cam, []).append(clip)
+                clip["close"] = t
+                closed.append((clip, cam))
+        elif kind == "e" or not after_error:
+            # An error ends its generator; the "finished" line right after it is
+            # that same end, so only a finished line no error came just before
+            # ends one by itself.
+            q = gens.get(cam) or []
+            # a generator this old ended unlogged (an engine restart cut it off)
+            while q and q[0]["t"] and t and _utc(t) - _utc(q[0]["t"]) > CLIP_LIFE_S:
+                q.pop(0)
+            if q:   # generators end in the order their recordings started
+                q.pop(0)["err"] = kind == "e"
+            if kind == "e":
+                erred[cam] = True
+    return [(c["close"], cam) for c, cam in closed if c["close"] and not c["err"]]
+
+
+def clip_window(rec, evs, start, end):
+    """The lost clips the record and the slice know of, and the record's new tail
+    (see LOST CLIPS).
+
+    rec is REC_STATE as read (anything unusable is no record), evs the slice's
+    clip_events, start and end its first and last stamps, all in the naive UTC
+    form. Returns (held, stalls, tail_from, tail): held is False when rec gave no
+    usable verdicts, so nothing is known of the clips before the slice; stalls the
+    lost clips, sorted; and the recordings of the last CLIP_TAIL_S with the stamp
+    they reach back from."""
+    form = "%Y-%m-%d %H:%M:%S"
+
+    def at(t, s=0):
+        return (datetime.strptime(t, form) + timedelta(seconds=s)).strftime(form)
+
+    head, pre = start, []
+    try:
+        have, reached = at(rec["from"]), at(rec["to"])
+        if reached < start:
+            raise ValueError("a hole: what came before the slice is unknown")
+        if not isinstance(rec["stalls"], list):   # a record from before LOST CLIPS
+            raise TypeError("stalls")
+        verdicts = []
+        for t, c in rec["stalls"]:
+            if not isinstance(c, str):
+                raise TypeError("stalls")
+            verdicts.append((at(t), c))
+        try:   # the record's last recordings, where they reach back before the slice
+            if not isinstance(rec["tail"], list):
+                raise TypeError("tail")
+            tail = []
+            for t, c, k in rec["tail"]:
+                if not isinstance(c, str) or k not in CLIP_KINDS:
+                    raise TypeError("tail")
+                tail.append((at(t), c, k))
+            if at(rec["tail_from"]) < start:
+                head, pre = at(rec["tail_from"]), [e for e in tail if e[0] < start]
+        except Exception:  # noqa: BLE001 - no usable tail: judged from the slice's head
+            head, pre = start, []
+        guard = max(head, min(at(head, STALL_GUARD_S), at(reached, -CLIP_LIFE_S)))
+        kept = [(t, c) for t, c in verdicts if t < guard]
+    except Exception:  # noqa: BLE001 - no usable record: the slice judges from its head
+        head, pre, have, guard, kept = start, [], None, start, []
+    read = pre + evs
+    own = [e for e in judge_clips(read) if e[0] >= guard or (have is not None and e[0] < have)]
+    cut = at(end, -CLIP_TAIL_S)
+    return (have is not None, sorted(kept + own), max(head, cut),
+            [[t, c, k] for t, c, k in read if t is not None and t >= cut])
+
+
+def recording_window(events, start, end, path=None, clips=None):
     """Merge this slice's recording errors into REC_STATE; return (events, minutes).
 
     events are (stamp, camera) pairs from the slice, start and end its first and
     last stamps, all in the naive UTC form, which sorts as time. minutes is the
-    span the returned events cover (see FIXED RATE WINDOW)."""
+    span the returned events cover (see FIXED RATE WINDOW).
+
+    clips, when given, are the slice's clip_events from its first line (before any
+    trim). The window's lost clips then go to the record's "stalls", and its last
+    recordings to "tail" and "tail_from" (see LOST CLIPS); (events, minutes,
+    stalls) is then returned."""
     path = path or REC_STATE
     form = "%Y-%m-%d %H:%M:%S"
     last = datetime.strptime(end, form)
+    held = None
     try:
         with open(path) as fh:
-            prev = json.load(fh)
+            prev = held = json.load(fh)
         seen = {t for t, _ in events}     # stamps are whole seconds: an error in the
         kept = [(t, c) for t, c in prev["events"]   # head's second may precede the head
                 if t < start or (t == start and t not in seen)]
@@ -985,20 +1222,34 @@ def recording_window(events, start, end, path=None):
         kept, covered, reached = [], start, start
     if reached < start or covered > start:   # a hole, or the slice reaches further back
         kept, covered = [], start
+    stalls = None
+    if clips is not None:
+        judged, stalls, tail_from, tail = clip_window(held, clips, start, end)
+        if not judged and covered < start:
+            # The record holds no verdicts (written before LOST CLIPS or by a
+            # rolled-back script, or malformed): the clips before the slice were
+            # not judged, so that time counts as unobserved and the record
+            # restarts at the slice, as after a hole.
+            kept, covered = [], start
     cutoff = (last - timedelta(minutes=WINDOW_MIN)).strftime(form)
     merged = [e for e in kept + sorted(events) if e[0] >= cutoff]
     covered = max(covered, cutoff)
+    record = {"from": covered, "to": end, "events": merged}
+    if stalls is not None:
+        stalls = [e for e in stalls if e[0] >= covered]
+        record.update(stalls=stalls, tail_from=tail_from, tail=tail)
     tmp = "%s.tmp.%d" % (path, os.getpid())
     try:
         with open(tmp, "w") as fh:
-            json.dump({"from": covered, "to": end, "events": merged}, fh)
+            json.dump(record, fh)
         os.replace(tmp, path)
     except Exception:  # noqa: BLE001 - the next slice overlaps this one, so it costs nothing
         try:
             os.remove(tmp)
         except Exception:  # noqa: BLE001
             pass
-    return merged, (last - datetime.strptime(covered, form)).total_seconds() / 60.0
+    minutes = (last - datetime.strptime(covered, form)).total_seconds() / 60.0
+    return (merged, minutes) if stalls is None else (merged, minutes, stalls)
 
 
 def emit(payload):
@@ -1074,6 +1325,9 @@ def main():
     span_min = (t1 - t0).total_seconds() / 60.0
     if span_min < MIN_SPAN_MIN:
         fail("span too short (%.1f min) - log just rotated?" % span_min)
+    # Read before the trim below: the recordings before the window are the context
+    # its first clips are judged with (see LOST CLIPS).
+    clips = clip_events(lines)
     if span_min > WINDOW_MIN:
         # keep only the last WINDOW_MIN minutes (timestamps are lexicographic)
         cutoff = (t1 - timedelta(minutes=WINDOW_MIN)).strftime("%Y-%m-%d %H:%M:%S")
@@ -1257,16 +1511,23 @@ def main():
         (win_start + max(DOOR_MOTION_WINDOW_S, DOOR_TRIP_S)) if win_start is not None else None,
         latest_open=latest_open)
 
-    # Alert metric = hard recording errors only. Error-coded closes are
-    # reported as context but excluded: code 3 also covers a benign
-    # max-duration cancel, so counting them over-flags healthy cameras. Video
-    # stalls stay out as well: each stalled recording also ends in a recording
-    # error that this metric already counts (see MID-SESSION VIDEO STALLS).
-    rec_events, window_min = recording_window(rec_events, stamps[0], stamps[1])
+    # Alert metric = lost or truncated clips: hard recording errors, plus the
+    # clips the hub closed with TIMEOUT that ended without one (see LOST CLIPS),
+    # each clip once. The lumped error-coded close count is reported as context
+    # but excluded: code 3 also covers a benign max-duration cancel, so counting
+    # it over-flags healthy cameras; of the codes, only a TIMEOUT enters, as the
+    # clip it lost. The episode count (video_stalls) stays out: one episode can
+    # cost several clips, or none.
+    rec_events, window_min, lost_clips = recording_window(rec_events, stamps[0], stamps[1],
+                                                          clips=clips)
     for _, name in rec_events:
         if name in rec:
             rec[name] += 1
-    fails = dict(rec)
+    lost = {n: 0 for n in CAMS.values()}   # stalled clips with no recording error
+    for _, name in lost_clips:
+        if name in lost:
+            lost[name] += 1
+    fails = {n: v + lost[n] for n, v in rec.items()}
     rates = {n: round(v / window_min * 60, 1) for n, v in fails.items()}
     worst = max(rates, key=rates.get)
     flapping = sorted(
@@ -1285,6 +1546,12 @@ def main():
     if fails[worst]:
         summary = "worst %s %.1f/hr over %.0fm; %d cam(s) over threshold" % (
             worst, rates[worst], window_min, len(flapping))
+        # The rates count lost clips; name those no recording error stands for, so
+        # the summary still matches recording_errors. Absent when there are none.
+        quiet_lost = sorted((n for n, v in lost.items() if v), key=lambda n: -lost[n])
+        if quiet_lost:
+            summary += "; incl. stalled clips with no recording error: " + ",".join(
+                "%s=%d" % (n, lost[n]) for n in quiet_lost)
     else:
         # Nothing to rank: a "worst" camera at 0.0/hr reads as a fault, so the
         # window says so plainly and `worst` is None.
