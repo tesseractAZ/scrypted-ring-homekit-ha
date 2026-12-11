@@ -333,17 +333,17 @@ Each poll is a fresh process, so every figure here is a short-lived per-poll pea
 - **`cam_motion.py`** fetches every motion row of its window (`on`, `off`, `unknown` and `unavailable` since 2026-12-01; `on` rows only before), plus each camera's few `ctx_sql` rows, as (timestamp, name, state) tuples, which `motion_onsets()` reduces to (timestamp, name) onsets. It keeps the onsets of the whole window and a second list of the 30-day corroboration subset. With `partial_loss.py` deployed that window is about 62 days (§9.5). `ev_sql` returned 30,177 rows on 2026-12-01 (measured on the reference fleet); the 30-day `on` subset was about 1,450 rows on 2026-09-14 (measured). The count depends on motion activity and on recorder retention (§9.5). Since 2026-12-06, with `partial_loss.py` deployed, it also fetches `sun.sun`'s rows over the same window (about 17,000, §9.5) and keeps only their state changes. It also loads the ~44 KB vision state, the door record and its own state file, which besides the proof latches now carries the background firing rates, vision-recall outcomes, partial-loss state, the recorder-gap cache and the room-switch visit log (size not re-measured, §9.6).
 - **`cam_health.py`** holds nine digests and a 1,160-byte state file (measured). Negligible in the process. The latest good frame of each camera stays in `/dev/shm/cam_snap/` between polls, and tmpfs pages are RAM: one snapshot per camera, resident until the next good frame replaces it or Home Assistant restarts (snapshot size depends on the camera; measure on your box).
 
-Measure the log payload yourself, since it is the figure that varies most with how chatty the engine is. Run this from a shell with `$SUPERVISOR_TOKEN` in its environment and Supervisor API access. The snippet prints only sizes and timing, because the add-on log can contain credentials; never print its content.
+Measure the log payload yourself, since it is the figure that varies most with how chatty the engine is. Run this from a host shell that can reach Docker: it runs inside the Core container and uses the deployed `cam_flap.py`'s own route to the Supervisor. (An add-on's shell has a different Supervisor identity, and its container has no `/config/scripts/cam_flap.py` unless it maps the folder.) The snippet prints only sizes and timing, because the add-on log can contain credentials; never print its content.
 
 ```sh
-python3 - <<'PY'
-import os, time, urllib.request
-r = urllib.request.Request(
-    "http://supervisor/addons/<scrypted_addon_slug>/logs?verbose=true",
-    headers={"Authorization": "Bearer " + os.environ["SUPERVISOR_TOKEN"],
-             "Range": "entries=:-60000:60000"})
+docker exec -i homeassistant python3 -B - <<'PY'
+import os, sys, time
+sys.path.insert(0, "/config/scripts")
+from cam_flap import ADDON, supervisor_open
 t = time.monotonic()
-b = urllib.request.urlopen(r, timeout=45).read()
+with supervisor_open("/addons/%s/logs?verbose=true" % ADDON, os.environ.get("SUPERVISOR_TOKEN"),
+                     headers={"Range": "entries=:-60000:60000"}, timeout=45) as r:
+    b = r.read()
 t = time.monotonic() - t
 n = max(b.count(b"\n"), 1)
 print(len(b), "bytes", n, "lines", len(b) // n, "B/line", round(t, 1), "s fetch",

@@ -2,7 +2,7 @@
 
 One [Scrypted](https://github.com/koush/scrypted) session is the only Ring cloud client on the automation side. It serves every camera to Apple HomeKit (with HomeKit Secure Video) and to Home Assistant. Around it runs a purpose-built monitoring and log-forensics stack:
 
-- **six Python scripts:** five monitors plus the partial-loss detector module that `cam_motion.py` imports, ≈8,600 lines, standard library plus Pillow;
+- **six Python scripts:** five monitors plus the partial-loss detector module that `cam_motion.py` imports, ≈8,700 lines, standard library plus Pillow;
 - **39 Home Assistant automations;**
 - **5 command-line sensors.**
 

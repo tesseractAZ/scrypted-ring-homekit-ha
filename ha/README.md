@@ -171,9 +171,11 @@ before deploying (grep for `<` to find them).
 6. **API calls**: all REST endpoints above are `http://<HA_HOST_IP>:8123/...`
    with an HA long-lived access token (`Authorization: Bearer <token>`).
    Note the flap monitor and the engine-log archive require an HAOS/Supervised
-   install — both read the add-on log through the Supervisor API using the
-   `SUPERVISOR_TOKEN` available inside the Core container; on Container/Core
-   installs, adapt the fetch. The motion monitor reads the default SQLite
+   install — both read the add-on log through the Supervisor API, over the
+   Unix socket the Supervisor offers inside the Core container
+   (`SUPERVISOR_SOCKET`, Supervisor 2026.10.5 or later) or, where there is
+   none, with the `SUPERVISOR_TOKEN` there; on Container/Core installs, adapt
+   the fetch. The motion monitor reads the default SQLite
    recorder (`/config/home-assistant_v2.db`, read-only); with MariaDB or
    PostgreSQL, adapt its queries.
 7. **Verify**: `sensor.camera_health` reads the camera count (all healthy),

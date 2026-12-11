@@ -14,7 +14,7 @@ This is a reference repository maintained on a best-effort basis, with no respon
 
 | Path | Deployed to | Runs as |
 |---|---|---|
-| `ha/scripts/*.py` (six scripts) | `/config/scripts/` | five `command_line` sensors, plus `partial_loss.py`, a module that `cam_motion.py` imports; all run **inside the Home Assistant Core container**, with Core's privileges and environment, including `SUPERVISOR_TOKEN` |
+| `ha/scripts/*.py` (six scripts) | `/config/scripts/` | five `command_line` sensors, plus `partial_loss.py`, a module that `cam_motion.py` imports; all run **inside the Home Assistant Core container**, with Core's privileges and environment, including its access to the Supervisor API |
 | `ha/packages/*.yaml` | `/config/packages/` | Home Assistant configuration: `command_line` sensors with fixed command strings (`python3 /config/scripts/<name>.py`, no templated arguments), template binary sensors, one trigger-based template sensor (`sensor.camera_alert_ledger`, whose state and `open` attribute are built from the data of the `camera_alert_pushed` and `camera_alert_cleared` events the automations fire), one `input_button` |
 | `ha/automations/*.json` | Home Assistant UI-managed automations in `/config/automations.yaml`, written through the config API | state, template, time, time-pattern, start-up and `persistent_notification` triggers; **no webhook trigger** |
 | `README.md`, `docs/` | - | documentation |
@@ -22,7 +22,7 @@ This is a reference repository maintained on a best-effort basis, with no respon
 
 The repository ships **no add-on, no container image, no Scrypted plugin and no AppArmor profile**. Scrypted runs as a third-party Home Assistant add-on whose code, configuration and confinement belong to its maintainers; the documentation configures it through Scrypted's own UI, and the scripts read its log.
 
-The scripts use the Python standard library, plus Pillow from the Core container in `cam_vision.py`. None of them opens a listening socket, spawns a shell or a subprocess, or deserialises anything but JSON (no `pickle`, `yaml.load` or `eval`). Every network call is plain HTTP to one of two local endpoints: the Supervisor (`http://supervisor`) and the host's own Scrypted HTTP port over loopback (`http://127.0.0.1:11080`). Files are written under `/config` (each monitor's own dotfile state and the engine-log archive directory) and under `/dev/shm/cam_snap/` in the Core container's tmpfs, a directory created with mode `0700` where `cam_health.py` leaves the latest good snapshot of each camera and a cycle marker for `cam_vision.py`.
+The scripts use the Python standard library, plus Pillow from the Core container in `cam_vision.py`. None of them opens a listening socket, spawns a shell or a subprocess, or deserialises anything but JSON (no `pickle`, `yaml.load` or `eval`). Every network call is plain HTTP to one of two local endpoints: the Supervisor (on the Unix socket named in `SUPERVISOR_SOCKET`, or at `http://supervisor` where no socket is offered) and the host's own Scrypted HTTP port over loopback (`http://127.0.0.1:11080`). Files are written under `/config` (each monitor's own dotfile state and the engine-log archive directory) and under `/dev/shm/cam_snap/` in the Core container's tmpfs, a directory created with mode `0700` where `cam_health.py` leaves the latest good snapshot of each camera and a cycle marker for `cam_vision.py`.
 
 ## Trust boundaries and untrusted input
 
@@ -35,11 +35,14 @@ The scripts use the Python standard library, plus Pillow from the Core container
 
 | Credential | Used by | Sent to | Stored |
 |---|---|---|---|
-| `SUPERVISOR_TOKEN` | `cam_flap.py`, `cam_logarchive.py` | `http://supervisor/addons/<scrypted_addon_slug>/logs`, and once per run `http://supervisor/supervisor/info` plus, on Supervisor 2026.10.3 or later, `http://supervisor/host/info` (the Supervisor version and host time zone, to read journal timestamps; skipped when `CAMFLAP_STAMP_ZONE` / `CAMLOG_STAMP_ZONE` is set); each as a Bearer header | never: read from the Core container's environment; not written, logged or published |
+| The Supervisor socket, its path in `SUPERVISOR_SOCKET` (no secret: the Supervisor knows the caller by the socket) | `cam_flap.py`, `cam_logarchive.py` | `GET /addons/<scrypted_addon_slug>/logs`, and once per run `/supervisor/info` plus, on Supervisor 2026.10.3 or later, `/host/info` (the Supervisor version and host time zone, to read journal timestamps; skipped when `CAMFLAP_STAMP_ZONE` / `CAMLOG_STAMP_ZONE` is set) | nothing to store |
+| `SUPERVISOR_TOKEN`, only where `SUPERVISOR_SOCKET` is unset or empty | `cam_flap.py`, `cam_logarchive.py` | the same paths under `http://supervisor`, each as a Bearer header | never: read from the Core container's environment; not written, logged or published |
 | Scrypted webhook tokens | `cam_health.py`, `cam_vision.py` | the URL path of `http://127.0.0.1:11080/endpoint/@scrypted/webhook/public/<device_id>/<webhook_token>/takePicture` | in the **deployed** copies under `/config/scripts/`, and therefore in Home Assistant backups; placeholders in this repository |
 | Home Assistant long-lived access token | the operator, for the REST deploy steps in [`ha/README.md`](ha/README.md) | Home Assistant's REST API | not used or stored by any script |
 
-`SUPERVISOR_TOKEN` is Home Assistant Core's own Supervisor token and carries Core's broad Supervisor API access. Anything that can modify `/config/scripts/` therefore runs code with it; see the hardening list below.
+Both routes carry Home Assistant Core's own Supervisor API access, which is broad: the token is Core's, and a connection on the socket is taken to be Core. Anything that can modify `/config/scripts/` therefore runs code with that access; see the hardening list below.
+
+The token route is the older one. Its support ends with Home Assistant 2027.6.0, and from 2026.12 its use raises a repair, so the scripts never fall back to it: a socket that is offered and fails is an error.
 
 Scrypted logs every webhook request with its URL, so the raw add-on log holds the webhook tokens in clear.
 
@@ -47,7 +50,7 @@ Scrypted logs every webhook request with its URL, so the raw add-on log holds th
 
 ### The raw Scrypted add-on log
 
-It is **not redacted**. It holds Ring session JWTs, webhook tokens and request URLs, ICE credentials, DTLS fingerprints, IPv4 and IPv6 addresses (the startup banner prints the host's global IPv6 address) and Ring device and location ids. Home Assistant administrators can read it on the add-on's log page, and so can anything holding a Supervisor token with log access. Never paste it into an issue; [`docs/operations.md`](docs/operations.md) shows how to measure it without printing its content.
+It is **not redacted**. It holds Ring session JWTs, webhook tokens and request URLs, ICE credentials, DTLS fingerprints, IPv4 and IPv6 addresses (the startup banner prints the host's global IPv6 address) and Ring device and location ids. Home Assistant administrators can read it on the add-on's log page, and so can anything whose Supervisor API access includes logs. Never paste it into an issue; [`docs/operations.md`](docs/operations.md) shows how to measure it without printing its content.
 
 ### The engine-log archive (`cam_logarchive.py`)
 
@@ -89,7 +92,7 @@ Scrypted holds the account's Ring refresh token, and every Scrypted plugin runs 
 4. **Close inbound IPv6.** On IPv6 the host is reachable without any port-forward if the router lets traffic in. Confirm that the router drops unsolicited inbound IPv6 to the host, at least TCP `10443`, `11080` and the pinned RTSP rebroadcast port, and test it from outside the LAN, for example from a mobile connection against the banner's Remote URL. For remote access, use a VPN.
 5. **Scrypted login and plugins.** Use a strong, unique Scrypted admin password, and install only the plugins the setup needs, from trusted sources.
 6. **Ring account.** Keep two-factor authentication on and review Authorized Client Devices in the Ring app; remove anything unknown.
-7. **Restrict `/config`.** Add-ons that map the configuration folder (Samba, SSH, file editors) can read the archive and its key and can change the scripts that run with `SUPERVISOR_TOKEN`. Install them only when needed and protect their credentials.
+7. **Restrict `/config`.** Add-ons that map the configuration folder (Samba, SSH, file editors) can read the archive and its key and can change the scripts that run with Core's Supervisor API access. Install them only when needed and protect their credentials.
 8. **Backups.** They contain the deployed scripts with their webhook tokens and the monitors' state: keep them encrypted and off untrusted storage.
 9. **Stay current.** Keep Home Assistant, the Supervisor and the Scrypted add-on updated.
 

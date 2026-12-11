@@ -56,11 +56,14 @@ NOTE: Range MUST use a negative skip (entries=:-N:N) for the live tail;
 entries=:0:N returns the OLDEST frozen slice.
 """
 import calendar
+import http.client
 import json
 import os
 import re
+import socket
 import time
 import sys
+import urllib.error
 import urllib.request
 from datetime import datetime, timedelta
 
@@ -204,6 +207,76 @@ class StampFormUnknown(RuntimeError):
     """A naive stamp whose reading cannot be determined: fail closed, never guess."""
 
 
+# SUPERVISOR ACCESS (2026-12-05). The Supervisor (2026.10.5 or later) serves its API to
+# Home Assistant (2026.4 or later) on a Unix socket, its path in SUPERVISOR_SOCKET, and
+# knows the caller by the socket it arrived on: no token is read there. The older way,
+# http://supervisor with Home Assistant's own SUPERVISOR_TOKEN, still answers, raises a
+# repair from Home Assistant 2026.12 on, and its support ends with Home Assistant
+# 2027.6.0. The rule is Home Assistant's own (hassio/handler.py): the socket whenever
+# SUPERVISOR_SOCKET is set, the token only where no socket is offered (an older
+# Supervisor or Home Assistant, or a Home Assistant container not re-created since the
+# Supervisor began to offer one). A socket that is offered and fails is an error and
+# never a reason to try the token: the token is what is ending.
+class _UnixConnection(http.client.HTTPConnection):
+    """HTTP over a Unix socket; the host name only fills the Host header."""
+
+    def __init__(self, host, unix_path=None, **kwargs):
+        http.client.HTTPConnection.__init__(self, host, **kwargs)
+        self._unix_path = unix_path
+
+    def connect(self):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            if self.timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+                sock.settimeout(self.timeout)
+            sock.connect(self._unix_path)
+        except BaseException:
+            sock.close()
+            raise
+        self.sock = sock
+
+
+class _UnixHandler(urllib.request.HTTPHandler):
+    def __init__(self, unix_path):
+        urllib.request.HTTPHandler.__init__(self)
+        self._unix_path = unix_path
+
+    def http_open(self, req):
+        return self.do_open(_UnixConnection, req, unix_path=self._unix_path)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """On the socket the connection itself is the identity, so a redirect is never
+    followed: a 3xx answer is an HTTPError like any other error status (a ValueError
+    when its Location cannot be parsed)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def supervisor_open(path, token=None, headers=None, timeout=10):
+    """Open GET <path> on the Supervisor API and return the response; the caller closes
+    it. Either transport gives the same response type, headers and line iteration, and
+    raises urllib.error.HTTPError on an error status. `timeout` is per socket operation;
+    `token` is used only where no socket is offered."""
+    headers = dict(headers or {})
+    unix_path = os.environ.get("SUPERVISOR_SOCKET")
+    if unix_path:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect(),
+                                             _UnixHandler(unix_path))
+        try:
+            return opener.open(urllib.request.Request("http://localhost" + path, headers=headers), timeout=timeout)
+        except urllib.error.HTTPError:
+            raise
+        except urllib.error.URLError as exc:
+            # A failed connect carries a file-style reason ("No such file or directory"):
+            # name the socket, so the error does not read as a fault of this script's own files.
+            raise urllib.error.URLError("Supervisor socket %s: %s" % (unix_path, exc.reason)) from exc
+    headers["Authorization"] = "Bearer " + (token or "")
+    return urllib.request.urlopen(urllib.request.Request("http://supervisor" + path, headers=headers),
+                                  timeout=timeout)
+
+
 def stamp_zone(token, default_utc=False):
     """(naive_is_local, tzinfo or None, note) for this run's stamps. naive_is_local is
     None when the Supervisor's version could not be read: a stamp that carries its own
@@ -222,9 +295,7 @@ def stamp_zone(token, default_utc=False):
             return True, None, "stamp zone %r unusable (%s): local time" % (forced, type(exc).__name__)
 
     def get(path):
-        req = urllib.request.Request("http://supervisor" + path,
-                                     headers={"Authorization": "Bearer " + (token or "")})
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with supervisor_open(path, token, timeout=10) as resp:
             return json.loads(resp.read().decode("utf-8"))["data"]
     try:
         ver = tuple(int(x) for x in re.findall(r"\d+", str(get("/supervisor/info")["version"]))[:3])
@@ -1450,18 +1521,15 @@ def fail(msg):
 
 def main():
     token = os.environ.get("SUPERVISOR_TOKEN")
-    if not token:
-        fail("SUPERVISOR_TOKEN unavailable")
+    if not token and not os.environ.get("SUPERVISOR_SOCKET"):
+        fail("no Supervisor access: SUPERVISOR_SOCKET and SUPERVISOR_TOKEN are both unset")
 
     global _ZONE
     _ZONE = stamp_zone(token)     # before the fetch: the version that serves the response
-    req = urllib.request.Request(
-        "http://supervisor/addons/%s/logs?verbose=true" % ADDON,
-        headers={"Authorization": "Bearer " + token,
-                 "Range": "entries=:-%d:%d" % (LINES, LINES)},
-    )
     try:
-        with urllib.request.urlopen(req, timeout=45) as resp:
+        with supervisor_open("/addons/%s/logs?verbose=true" % ADDON, token,
+                             headers={"Range": "entries=:-%d:%d" % (LINES, LINES)},
+                             timeout=45) as resp:
             raw = resp.read()
     except Exception as exc:  # noqa: BLE001
         fail("log fetch: %s" % exc)
