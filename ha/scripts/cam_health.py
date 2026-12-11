@@ -85,6 +85,23 @@ TIMEOUT = 15
 # previous probe. The state keys "carries" and "carried" are written only while
 # non-zero, so a fleet without carries writes the same state as before.
 FREEZE_CARRY_MAX = 2
+HOLD_GAP_S = 200     # the scan is 120 s: a later run follows a gap
+BOOT_ID = "/proc/sys/kernel/random/boot_id"   # changes at every host boot
+# HELD ON A MISS (2026-12-09). The first failed probe of a camera already in a
+# degraded tier leaves it in that tier; only a good probe takes it out. A failed
+# probe says nothing about recovery, yet it used to empty frozen_count: on
+# 2026-12-08 a camera stale for 23 h answered one probe with HTTP 500 while a
+# Scrypted plugin updated itself, the 30-min degraded hold restarted, and the
+# phone was paged again at night for the fault it had already paged. The hold
+# ends where the down tier begins (DOWN_AFTER), so a held camera is never also
+# down, and a camera in no tier still reads pending on its first miss. Only a
+# miss on the run after the previous one is held, within HOLD_GAP_S and on the same
+# host boot (BOOT_ID; a reboot can be shorter than the gap): after a reboot or any
+# gap in the polls, Home Assistant's start-up check is what pages a standing
+# fault, and a tier latched by a held miss there would page it a second time
+# through the re-armed degraded trigger. fleet_stale
+# is not held: it reads one cycle by design, so a cycle of misses inside a
+# fleet-wide stall still restarts its 5-min hold.
 # FLEET-STALE LABEL (2026-12-01). The fleet-stale summary names which of the two
 # measured signatures the cycle matches. Over 9.6 days (2026-11-21 to 12-01) there
 # were 9 single-cycle readings, none longer than one probe: 4 had all 9 frames
@@ -193,6 +210,15 @@ def main():
         st = json.load(open(STATE))
     except Exception:
         st = {}
+    ran = st.get("_ran") if isinstance(st, dict) else None
+    try:
+        with open(BOOT_ID) as fh:
+            boot = fh.read().strip() or None
+    except Exception:  # noqa: BLE001 - no boot id: no miss is held
+        boot = None
+    recent = (isinstance(ran, (int, float)) and not isinstance(ran, bool)
+              and 0 <= time.time() - ran <= HOLD_GAP_S
+              and boot is not None and st.get("_boot") == boot)   # HELD ON A MISS
 
     with ThreadPoolExecutor(max_workers=9) as ex:
         results = list(ex.map(probe, CAMS))
@@ -203,6 +229,7 @@ def main():
     stale_lat = []  # ...and those probes' latencies (FLEET-STALE LABEL)
     miss_now = 0    # cams whose probe failed THIS cycle, before DOWN_AFTER tolerance
     pending = 0     # first miss of the DOWN_AFTER tolerance: not alerted, NOT healthy
+                    # (a camera already degraded stays so instead: HELD ON A MISS)
     for name, code, nbytes, h, latency in results:
         prev = st.get(name, {})
         if code == 200 and nbytes >= MIN_BYTES and h:
@@ -243,11 +270,20 @@ def main():
             # hard failure: consecutive-miss tolerance; keep prior hash/streak
             miss_now += 1
             fails = prev.get("fails", 0) + 1
-            st[name] = {**prev, "fails": fails, "slowc": 0}
+            # HELD ON A MISS: the tier the last good probe left it in, if any
+            held = recent and fails < DOWN_AFTER and (
+                "frozen" if prev.get("same", 0) >= FREEZE_PROBES
+                else "slow" if prev.get("slowc", 0) >= SLOW_AFTER else None)
+            st[name] = {**prev, "fails": fails,
+                        "slowc": prev.get("slowc", 0) if held else 0}
             reason = f"down({code or 'timeout'})" if code != 200 else f"tiny({nbytes}b)"
             if fails >= DOWN_AFTER:
                 down.append(name)
                 detail[name] = f"{reason} x{fails}"
+            elif held:
+                (frozen if held == "frozen" else slow).append(name)
+                detail[name] = (f"{'stale snapshot' if held == 'frozen' else 'slow'}"
+                                f" (held: this probe missed, {code or 'timeout'})")
             else:
                 # First miss of the tolerance window. Previously counted healthy,
                 # which published '9/9 OK' during a 9/9 probe blackout (6 recorder
@@ -257,6 +293,7 @@ def main():
                 detail[name] = f"miss({code or 'timeout'})"
 
     t_run = time.time()
+    st["_ran"], st["_boot"] = t_run, boot
     down_late = tier_late(st, "down", down, t_run, DOWN_HOLD_S)
     degraded_late = tier_late(st, "degraded", frozen + slow, t_run, DEGRADED_HOLD_S)
 

@@ -690,6 +690,56 @@ CLIP_TAIL_S = STALL_GUARD_S + CLIP_LIFE_S   # the record's tail: its last record
 CLIP_KINDS = ("s", "t", "c", "e", "f", "r")  # clip_events kinds
 
 
+# ---------------------------------------------------------------------------
+# NOT RECORDING (2026-12-09). Every failure above is a failure of a recording that
+# was made, so a home hub that asks for none reads as a perfect 0.0/h. On
+# 2026-12-08 02:45 UTC HomeKit stopped recording every camera; motion still
+# reached Scrypted and Home Assistant, and this sensor said "no recording errors"
+# for a day. So each motion onset is also matched with a recording.
+#
+# A motion is recorded when its camera logs any line of a recording's life
+# (clip_events: started, closed, error, finished) from REC_BEFORE_S before the
+# onset - one is already running, at most 192 s long - to REC_AFTER_S after it.
+# The hub starts one within 2 s (p99). Measured on the engine-log archive: 1 of
+# the 9,620 onsets from 2026-10-30 to the outage went unrecorded, and all 245 of
+# the 24 h after it. Any one recording ends a run, so before the outage no run of
+# unrecorded motions was longer than 1.
+#
+# A camera is NOT RECORDING after NOREC_MIN unrecorded motions in a row that span at
+# least NOREC_HOLD_S, so a hub or an engine that restarts in less cannot raise it
+# on its own (it can complete a run that an earlier unrecorded motion opened, with
+# no recording since). A whole-home OUTAGE is the same test on the motions of all
+# cameras together, at least two of them, since any camera last began a recording:
+# the busy cameras show it long before each quiet one would on its own. A camera
+# whose own run is older than that recording is out by itself and is no evidence
+# of an outage. Only a "started" line ends a run or proves the hub alive; the
+# other lines of a recording can belong to one that began before the hub went.
+#
+# An outage ends when two cameras have begun recordings again (one that misses a
+# motion afterwards no longer counts). Each camera whose run began in it is then
+# WAITING: its unrecorded motions may be the outage's alone, and one camera
+# recording says nothing about another. Its run is closed, so its next unrecorded
+# motions start a new one, judged like any camera's (as part of a relapse of the
+# whole home, too); only its own recording clears it. Waiting cameras keep the
+# verdict on (recording_gap.waiting) without a page, so a recovery is not
+# announced before each camera has shown it; one still out is paged by its new run.
+# A new outage needs a camera that an ended outage did not leave waiting: two whose
+# unrecorded motions fell in it and that stayed dead would otherwise read as the
+# whole home at night, when no working camera has motion to record. A dead camera
+# with no motion during the outage never waited, so it still counts.
+#
+# Only a recording clears: no motion, a poll that fails, or an engine that logs
+# nothing leaves the runs in NOREC_STATE as they were. A motion is judged once,
+# when the log has run REC_AFTER_S past it. After a hole in the log (a slice that
+# starts past the last motion judged) judging resumes REC_BEFORE_S into the slice,
+# where a recording already running would show.
+NOREC_STATE = os.environ.get("CAMFLAP_NOREC_STATE", "/config/.cam_flap_norec_state.json")
+NOREC_MIN = 3
+NOREC_HOLD_S = 1800
+REC_BEFORE_S = 240
+REC_AFTER_S = 60
+
+
 _TS_FMT = "%Y-%m-%d %H:%M:%S"
 
 
@@ -1252,6 +1302,123 @@ def recording_window(events, start, end, path=None, clips=None):
     return (merged, minutes) if stalls is None else (merged, minutes, stalls)
 
 
+def motion_events(lines):
+    """(stamp, camera) of each motion onset of a known camera, in journal order."""
+    out = []
+    for ln in lines:
+        mm = MOTION_RE.search(ln) if "onMotionDetected" in ln else None
+        tsm = TS_RE.match(ln) if mm else None
+        if tsm and mm.group(1).strip() in CAMS:
+            out.append((tsm.group(1), CAMS[mm.group(1).strip()]))
+    return out
+
+
+def _lost(runs):
+    """Whether these runs [n, first, last] together are enough unrecorded motions."""
+    return (sum(r[0] for r in runs) >= NOREC_MIN
+            and max(r[2] for r in runs) - min(r[1] for r in runs) >= NOREC_HOLD_S)
+
+
+def _norec_load(path):
+    """NOREC_STATE as (to, heard, runs, out, wait); raises if it is not usable."""
+    with open(path) as fh:
+        p = json.load(fh)
+    names, out = set(CAMS.values()), p["out"]
+    if not _finite(p["to"]) or not (p["heard"] is None or _finite(p["heard"])):
+        raise ValueError("norec state")
+    runs = {c: [int(r[0]), int(r[1]), int(r[2])] for c, r in p["runs"].items() if c in names}
+    if any(len(p["runs"][c]) != 3 or r[0] < 1 or r[1] > r[2] for c, r in runs.items()):
+        raise ValueError("norec state")
+    if out is not None:
+        out = dict({k: {c for c in out[k] if c in names}
+                    for k in ("cams", "back")},
+                   since=int(out["since"]), motions=int(out["motions"]))
+    return p["to"], p["heard"], runs, out, {c for c in p["wait"] if c in names}
+
+
+def not_recording(motions, clips, start, end, path=None):
+    """Match the slice's motions with its recordings and update NOREC_STATE (see
+    NOT RECORDING); return (cameras not recording, gap).
+
+    motions are motion_events and clips clip_events of the slice from its first
+    line, start and end its first and last stamps, all naive UTC. gap is {"fleet":
+    the whole-home outage {"since" (epoch of its first unrecorded motion),
+    "motions"} or None, "cams": the same for each camera out on its own,
+    "waiting": the cameras an ended outage left unconfirmed}."""
+    path = path or NOREC_STATE
+    done, heard, runs, out, wait = None, None, {}, None, set()
+    upto = _utc(end) - REC_AFTER_S
+    since = _utc(start) + REC_BEFORE_S
+    try:
+        done, heard, runs, out, wait = _norec_load(path)
+        if done > upto + NOREC_HOLD_S:   # from a clock that ran ahead
+            done, heard, runs, out, wait = None, None, {}, None, set()
+    except Exception:  # noqa: BLE001 - no usable state: the slice is all that is known
+        pass
+    if done is not None:
+        since = max(since, done)
+    rec = {}                       # camera -> its recording lines' times
+    began = []                     # (time, camera) of each recording's "started"
+    for t, c, k in clips:
+        if t is not None and k != "r":
+            rec.setdefault(c, []).append(_utc(t))
+            if k == "s":
+                began.append((_utc(t), c))
+    evs = [(t, 0, c) for t, c in began if since < t <= upto]
+    for t, c in motions:
+        t = _utc(t)
+        if since < t <= upto and not any(t - REC_BEFORE_S <= x <= t + REC_AFTER_S
+                                         for x in rec.get(c, ())):
+            evs.append((t, 1, c))
+
+    for t, missed, c in sorted(evs):
+        if not missed:
+            heard = t
+            runs.pop(c, None)
+            wait.discard(c)
+            if out is not None:
+                out["back"].add(c)
+                if len(out["back"]) >= 2:
+                    for k in [k for k, r in runs.items() if r[1] >= out["since"]]:
+                        wait.add(k)
+                        del runs[k]
+                    out = None
+            continue
+        r = runs.setdefault(c, [0, t, t])
+        r[0], r[2] = r[0] + 1, t
+        if out is not None:
+            out["motions"] += 1
+            out["cams"].add(c)
+            out["back"].discard(c)
+            continue
+        own = {k: r for k, r in runs.items() if heard is None or r[1] >= heard}
+        if len(own) >= 2 and set(own) - wait and _lost(own.values()):
+            out = {"since": min(r[1] for r in own.values()),
+                   "motions": sum(r[0] for r in own.values()),
+                   "cams": set(own), "back": set()}
+
+    tmp = "%s.tmp.%d" % (path, os.getpid())
+    try:
+        with open(tmp, "w") as fh:
+            json.dump({"to": max(since, upto), "heard": heard, "runs": runs,
+                       "out": out and {k: sorted(v) if isinstance(v, set) else v
+                                       for k, v in out.items()},
+                       "wait": sorted(wait)}, fh)
+        os.replace(tmp, path)
+    except Exception:  # noqa: BLE001 - the next slice overlaps this one
+        try:
+            os.remove(tmp)
+        except Exception:  # noqa: BLE001
+            pass
+
+    alone = {c: {"since": r[1], "motions": r[0]} for c, r in sorted(runs.items())
+             if _lost([r]) and (out is None or r[1] < out["since"])}
+    nr = set(alone) | (out["cams"] - out["back"] if out else set())
+    return (sorted(nr),
+            {"fleet": out and {"since": out["since"], "motions": out["motions"]},
+             "cams": alone, "waiting": sorted(wait - nr)})
+
+
 def emit(payload):
     base = {
         "span_min": None, "window_min": None, "rates": None, "counts": None,
@@ -1269,6 +1436,7 @@ def emit(payload):
         "door_feed": None,
         "closed_timeout": None, "closed_cancelled": None, "closed_other": None,
         "video_stalls": None, "video_stall_times": None,
+        "not_recording": None, "recording_gap": None,
         "summary": "", "error": None,
     }
     base.update(payload)
@@ -1328,6 +1496,8 @@ def main():
     # Read before the trim below: the recordings before the window are the context
     # its first clips are judged with (see LOST CLIPS).
     clips = clip_events(lines)
+    # Before the trim too: a run of unrecorded motions can outlast the window.
+    unrecorded, gap = not_recording(motion_events(lines), clips, stamps[0], stamps[1])
     if span_min > WINDOW_MIN:
         # keep only the last WINDOW_MIN minutes (timestamps are lexicographic)
         cutoff = (t1 - timedelta(minutes=WINDOW_MIN)).strftime("%Y-%m-%d %H:%M:%S")
@@ -1556,6 +1726,18 @@ def main():
         # Nothing to rank: a "worst" camera at 0.0/hr reads as a fault, so the
         # window says so plainly and `worst` is None.
         summary = "no recording errors over %.0fm" % window_min
+    if gap and gap["waiting"] and not unrecorded:
+        summary = "RECORDING NOT CONFIRMED: %s (no recording since the outage); %s" % (
+            ",".join(gap["waiting"]), summary)
+    if unrecorded:
+        # First, and instead of "no recording errors" when no camera records: with
+        # no recordings there is nothing that could fail.
+        note = "NOT RECORDING: " + "; ".join(
+            "%s, %d motion event(s) with no clip since %sZ" % (
+                who, g["motions"], time.strftime(_TS_FMT, time.gmtime(g["since"])))
+            for who, g in ([("whole home", gap["fleet"])] if gap["fleet"] else [])
+            + sorted(gap["cams"].items()))
+        summary = note if gap["fleet"] and not fails[worst] else note + "; " + summary
     lead = summary
     if push_undecryptable_rate >= 1.0:
         summary += "; undecryptable push msgs %.1f/hr" % push_undecryptable_rate
@@ -1646,6 +1828,7 @@ def main():
         "closed_timeout": closed_by["timeout"], "closed_cancelled": closed_by["cancelled"],
         "closed_other": closed_by["other"],
         "video_stalls": video_stalls, "video_stall_times": video_stall_times,
+        "not_recording": unrecorded, "recording_gap": gap,
         "summary": summary,
     })
 

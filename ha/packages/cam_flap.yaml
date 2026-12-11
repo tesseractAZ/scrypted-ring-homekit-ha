@@ -55,6 +55,11 @@ command_line:
         # whether door openings still arrive: {state live|silent|unknown, last_open,
         # silent_h, watched_h}; the door-coverage binary below needs "live"
         - door_feed
+        # cameras whose motion HomeKit is not recording, and {fleet: {since (epoch),
+        # motions} or none, cams: {camera: the same}, waiting: [cameras]}: the whole-home
+        # outage, each camera out on its own, and those an ended outage left unconfirmed
+        - not_recording
+        - recording_gap
         # error-coded closes split by HAP close reason (sum = closed_with_error):
         # hub TIMEOUT (6) vs CANCELLED (3, a clip ending) vs any other code
         - closed_timeout
@@ -95,3 +100,18 @@ template:
              and (state_attr('sensor.camera_flap_rate', 'door_feed') or {}).get('state') == 'live' }}
         attributes:
           failing: "{{ state_attr('sensor.camera_flap_rate', 'door_coverage_failing') }}"
+      # Motion arrives but HomeKit records none of it (cam_flap.py NOT RECORDING). The
+      # rates above count failures of recordings that were made, so a home hub that asks
+      # for none reads 0.0. On while a camera is not recording, or not yet confirmed
+      # recording after an outage (waiting). Silence never turns this off. Unavailable, not "off", when the monitor has
+      # failed or has not published the verdict.
+      - name: Camera not recording
+        unique_id: camera_not_recording
+        device_class: problem
+        state: >-
+          {{ (state_attr('sensor.camera_flap_rate', 'not_recording') or []) | length > 0
+             or ((state_attr('sensor.camera_flap_rate', 'recording_gap') or {}).get('waiting') or [])
+                | length > 0 }}
+        availability: >-
+          {{ states('sensor.camera_flap_rate') | float(-1) >= 0
+             and state_attr('sensor.camera_flap_rate', 'not_recording') is not none }}

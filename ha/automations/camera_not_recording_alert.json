@@ -1,0 +1,91 @@
+{
+  "id": "camera_not_recording_alert",
+  "alias": "Cameras - not recording",
+  "description": "Pages when motion still arrives but HomeKit records none of it. The flap alert counts failures of recordings that were made, so a home hub that stops asking for clips reads 0.0/h: on 2026-12-08 HomeKit stopped recording every camera and nothing paged for a day. cam_flap.py matches each motion onset with a recording (see NOT RECORDING there) and publishes not_recording (the cameras) and recording_gap: fleet, the whole-home outage, and cams, each camera out on its own, with the first unrecorded motion and the count, plus waiting: cameras an ended outage left unconfirmed, which keep the binary on without a push until each records (one still out is paged by its new run). It takes 3 unrecorded motions in a row spanning 30 min; 1 of 9,620 onsets in the 39 days before that outage went unrecorded. The hold is in the script and only recordings clear it, so this fires on binary_sensor.camera_not_recording turning on, with no `for:`. ONE PUSH PER OUTAGE: each outage is a subject named for its start ('all cameras@<epoch>', '<camera>@<epoch>'), and a push is sent only when sensor.camera_alert_ledger's open entry lacks one of the current subjects. So a restart, a reload or a monitor error repeats the card and not the push, and a second outage pushes even if another camera has kept the binary on since the first. One that starts while the binary is already on is pushed when recording_gap changes; that trigger waits 30 s, so the turn-on run has recorded its own push first. The hourly re-assert (:07) restores the card and never pushes. The run first waits up to 5 min for the ledger to be restored after a start; with no ledger at all only the turn-on pushes. camera_all_clear says when it is over.",
+  "triggers": [
+    {
+      "trigger": "state",
+      "entity_id": "binary_sensor.camera_not_recording",
+      "to": "on",
+      "id": "on"
+    },
+    {
+      "trigger": "state",
+      "entity_id": "sensor.camera_flap_rate",
+      "attribute": "recording_gap",
+      "for": {
+        "seconds": 30
+      },
+      "id": "gap"
+    },
+    {
+      "trigger": "time_pattern",
+      "minutes": "7",
+      "id": "reassert"
+    }
+  ],
+  "conditions": [
+    {
+      "condition": "state",
+      "entity_id": "binary_sensor.camera_not_recording",
+      "state": "on"
+    }
+  ],
+  "actions": [
+    {
+      "wait_template": "{{ is_number(states('sensor.camera_alert_ledger')) }}",
+      "timeout": "00:05:00",
+      "continue_on_timeout": true
+    },
+    {
+      "condition": "state",
+      "entity_id": "binary_sensor.camera_not_recording",
+      "state": "on"
+    },
+    {
+      "action": "persistent_notification.create",
+      "data": {
+        "notification_id": "camera_not_recording",
+        "title": "📹 Cameras not recording",
+        "message": "{% set g = state_attr('sensor.camera_flap_rate','recording_gap') or {} %}{% set f = g.get('fleet') %}{% set cams = g.get('cams') or {} %}{% set w = g.get('waiting') or [] %}{% if f %}HomeKit has stopped recording: {{ f.motions }} motion events since {{ f.since | timestamp_custom('%a %b %-d, %-I:%M %p', true, 'an unknown time') }} made no clips.{% if cams %} Also out on their own: {% for c, v in cams.items() %}{{ c }} ({{ v.motions }} motion events since {{ v.since | timestamp_custom('%a %b %-d, %-I:%M %p', true, 'an unknown time') }}){{ ', ' if not loop.last }}{% endfor %}.{% endif %}{% elif cams %}HomeKit is not recording {% for c, v in cams.items() %}{{ c }} ({{ v.motions }} motion events since {{ v.since | timestamp_custom('%a %b %-d, %-I:%M %p', true, 'an unknown time') }}){{ ', ' if not loop.last }}{% endfor %}.{% elif w %}Recording is back for the other cameras.{% else %}HomeKit is not recording.{% endif %}{% if w %} Not confirmed yet: {{ w | join(', ') }} (no recording since the outage).{% endif %}{% if f or cams %}\n\nMotion still reaches Scrypted (its log has these motion events), so the gap is between Scrypted's HomeKit plugin and the Apple home hub. In the Home app, check that the cameras show live video and recent clips, and that a home hub is connected. If recent clips are there, the recordings are fine and the engine log's wording has changed. Otherwise restart the home hub, then reload the HomeKit plugin in Scrypted. If it is one camera, check its recording setting in the Home app first.{% else %}\n\nEach camera listed had motion during the outage that made no clip, and it has not recorded since. Its next recorded motion confirms it; walking past it is enough. One that keeps missing is paged on its own.{% endif %} {{ now().strftime('%b %-d %-I:%M %p') }}."
+      }
+    },
+    {
+      "variables": {
+        "want": "{% set g = state_attr('sensor.camera_flap_rate','recording_gap') or {} %}{% set f = g.get('fleet') %}{% set cams = g.get('cams') or {} %}{% set w = g.get('waiting') or [] %}{% set ns = namespace(k=['all cameras@' ~ (f.since | int(0))] if f else []) %}{% for c, v in cams.items() %}{% set ns.k = ns.k + [c ~ '@' ~ (v.since | int(0))] %}{% endfor %}{{ ns.k }}",
+        "told": "{% set e = (state_attr('sensor.camera_alert_ledger','open') or {}).get('camera_not_recording') or {} %}{{ (e.get('subjects') or {}).keys() | list }}"
+      }
+    },
+    {
+      "choose": [
+        {
+          "conditions": [
+            {
+              "condition": "template",
+              "value_template": "{{ trigger.id != 'reassert' and (want | reject('in', told) | list | count) > 0 and (trigger.id == 'on' or is_number(states('sensor.camera_alert_ledger'))) }}"
+            }
+          ],
+          "sequence": [
+            {
+              "action": "notify.<your_mobile_app_target>",
+              "data": {
+                "title": "📹 Cameras not recording",
+                "message": "{% set g = state_attr('sensor.camera_flap_rate','recording_gap') or {} %}{% set f = g.get('fleet') %}{% set cams = g.get('cams') or {} %}{% set w = g.get('waiting') or [] %}{% if f %}HomeKit has stopped recording: {{ f.motions }} motion events since {{ f.since | timestamp_custom('%a %b %-d, %-I:%M %p', true, 'an unknown time') }} made no clips.{% if cams %} Also out on their own: {% for c, v in cams.items() %}{{ c }} ({{ v.motions }} motion events since {{ v.since | timestamp_custom('%a %b %-d, %-I:%M %p', true, 'an unknown time') }}){{ ', ' if not loop.last }}{% endfor %}.{% endif %}{% elif cams %}HomeKit is not recording {% for c, v in cams.items() %}{{ c }} ({{ v.motions }} motion events since {{ v.since | timestamp_custom('%a %b %-d, %-I:%M %p', true, 'an unknown time') }}){{ ', ' if not loop.last }}{% endfor %}.{% elif w %}Recording is back for the other cameras.{% else %}HomeKit is not recording.{% endif %}{% if w %} Not confirmed yet: {{ w | join(', ') }} (no recording since the outage).{% endif %}"
+              }
+            },
+            {
+              "event": "camera_alert_pushed",
+              "event_data": {
+                "card": "camera_not_recording",
+                "title": "📹 Cameras not recording",
+                "subjects": "{% set g = state_attr('sensor.camera_flap_rate','recording_gap') or {} %}{% set f = g.get('fleet') %}{% set cams = g.get('cams') or {} %}{% set w = g.get('waiting') or [] %}{% set ns = namespace(k=['all cameras@' ~ (f.since | int(0))] if f else []) %}{% for c, v in cams.items() %}{% set ns.k = ns.k + [c ~ '@' ~ (v.since | int(0))] %}{% endfor %}{% set d = namespace(v=[]) %}{% for k in ns.k %}{% set d.v = d.v + [(k, true)] %}{% endfor %}{{ dict(d.v) }}"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "mode": "single",
+  "max_exceeded": "silent"
+}

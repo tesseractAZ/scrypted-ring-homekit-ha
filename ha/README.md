@@ -66,16 +66,24 @@ before deploying (grep for `<` to find them).
    camera (while it is empty no trip is judged per camera and
    `camera_door_coverage_alert` cannot fire); and `ALERT_HR_OVERRIDES` ships
    empty — add a raised threshold per known-chronic camera if you have one.
+   Its not-recording test assumes HomeKit (HKSV) recording is on for every
+   camera in `CAMS`: a camera that never records reads as not recording for
+   good. Where some or all do not record, skip
+   `automations/camera_not_recording_alert.json` and
+   `camera_not_recording_recovered.json`
+   (`binary_sensor.camera_not_recording` then stays on).
    `automations/front_door_doorbell_announce.json` needs your speaker and TTS
    entity ids. `automations/go2rtc_reload_on_start.json` needs the go2rtc
    config-entry id — find it with `GET /api/config/config_entries/entry` (filter
    `domain: go2rtc`). Every fault alert (except the card-only
    `camera_log_archive_event`) also carries a `notify.<your_mobile_app_target>`
    action, and so do `camera_room_walk_test` (two steps) and `camera_all_clear`
-   (`grep -l your_mobile_app_target automations/*.json` lists the 17 files) —
+   (`grep -l your_mobile_app_target automations/*.json` lists the 18 files) —
    replace it with your own push target, or delete those steps if you only want
    the in-UI cards. `camera_all_clear` has no card: without a push target, skip
-   it and `packages/cam_allclear.yaml`, which only it reads. Leaving the target
+   it and `packages/cam_allclear.yaml` (besides it, only
+   `camera_not_recording_alert` reads that ledger, and without it waits 5 min
+   before posting its card). Leaving the target
    unreplaced makes the automation error at run time. Note the push steps are
    deliberately gated so that a re-assert (which exists only to restore a card a
    restart erased) does not re-notify: only genuinely new information reaches
@@ -133,12 +141,14 @@ before deploying (grep for `<` to find them).
    changed package (a new sensor or new `json_attributes`) applies with
    `command_line.reload`; reload it BEFORE `template.reload`, so the template
    sensors (including the two delayed dead-man binaries) first render against
-   the new attributes, and check just before `template.reload` that the five
+   the new attributes, and check just before `template.reload` that the six
    binaries whose onset trigger has no `not_from: unavailable` are off:
    `binary_sensor.camera_monitor_stalled`,
    `binary_sensor.camera_vision_monitor_problem`,
-   `binary_sensor.cameras_flapping`, `binary_sensor.camera_motion_stale` and
-   `binary_sensor.camera_log_archive_events`. The reload writes each template
+   `binary_sensor.cameras_flapping`, `binary_sensor.camera_motion_stale`,
+   `binary_sensor.camera_log_archive_events` and
+   `binary_sensor.camera_not_recording` (its re-fire only re-posts the card
+   while `sensor.camera_alert_ledger` holds the outage). The reload writes each template
    entity `unavailable` and then its state again, so an `on` one re-fires its
    onset automation. The other three template binaries with an onset
    automation (`binary_sensor.camera_log_archive_down`,
@@ -596,6 +606,15 @@ only if an outage ever shows up here first.
   push-decrypt tier is among them) for all of them to clear, and pages once if
   any is still present, with "(present since Home Assistant started)"; mode is
   parallel so that wait cannot drop a live trigger.
+- `camera_not_recording_alert` / `_recovered` — motion that HomeKit does not record:
+  a camera with three unrecorded motions in a row over at least 30 min, or all the
+  cameras together, the whole home (NOT RECORDING in `cam_flap.py`). One push per
+  outage: each is named for its start, and a push is sent only when the entry in
+  `sensor.camera_alert_ledger` lacks one of the current outages. An outage that
+  starts while the binary is already on is pushed when `recording_gap` changes; the
+  :07 re-assert only restores the card. Cameras an ended outage left unconfirmed
+  keep the binary on, without a push, until each records. `_recovered` (the off
+  edge, plus an hourly sweep at :19) only dismisses the card.
 - `camera_door_coverage_alert` / `_recovered` — per-camera door coverage (see the
   door-contact section above): pages when a camera keeps failing to report motion
   at its own door while other cameras see the activity. The push is gated on the
@@ -992,16 +1011,17 @@ because a fault present when the triggers arm can never fire them.
 - `camera_all_clear` — one push when a camera fault that **pushed** has recovered:
   "✅ Camera all-clear — Cleared: <the alert's title>. First alert 1 h 40 min ago,
   2 alerts. Cameras now: 9/9 OK." Each pushing fault alert but the two not recorded
-  (below), fourteen in all, fires `camera_alert_pushed` {card, title[, subjects]}
+  (below), fifteen in all, fires `camera_alert_pushed` {card, title[, subjects]}
   right after its notify call returns, and `sensor.camera_alert_ledger`
   (`packages/cam_allclear.yaml`) keeps those cards open across restarts. Every 5 min
   this sweep gathers the indicator states into plain values and gives each open card
   one verdict:
-  - **clear** (push, then close) when the card's own recovery test passes. Thirteen tests
+  - **clear** (push, then close) when the card's own recovery test passes. Fourteen tests
     hold the fault indicator for the same time as that card's recovered automation
     (35 min for camera health, 30 for flap, the flap and vision dead-men, motion-dead
     and partial loss, 60 for door coverage, 15 for a stalled monitor, 5 for the health,
-    motion and partial-loss test dead-men, none for fleet drop and the log archive). The
+    motion and partial-loss test dead-men, none for fleet drop and the log archive), and
+    60 min for not recording, whose card is dismissed as soon as its indicator clears. The
     fleet-wide no-motion card (`cameras_motion_stale`) has no hold: it clears when a
     motion-monitor sample at most 35 min old shows the fleet's latest motion event came
     after its last push, and it never closes silently. Four cards also need evidence,

@@ -2,11 +2,11 @@
 
 One [Scrypted](https://github.com/koush/scrypted) session is the only Ring cloud client on the automation side. It serves every camera to Apple HomeKit (with HomeKit Secure Video) and to Home Assistant. Around it runs a purpose-built monitoring and log-forensics stack:
 
-- **six Python scripts:** five monitors plus the partial-loss detector module that `cam_motion.py` imports, ≈8,400 lines, standard library plus Pillow;
-- **37 Home Assistant automations;**
+- **six Python scripts:** five monitors plus the partial-loss detector module that `cam_motion.py` imports, ≈8,600 lines, standard library plus Pillow;
+- **39 Home Assistant automations;**
 - **5 command-line sensors.**
 
-Together they detect the failures a camera system usually hides: a dead camera behind a cached snapshot, an event path that has gone silent while every probe stays green, streams that flap without missing a snapshot, and a camera that slowly stops seeing people at its own door.
+Together they detect the failures a camera system usually hides: a dead camera behind a cached snapshot, an event path that has gone silent while every probe stays green, streams that flap without missing a snapshot, a home hub that has stopped recording while motion still arrives, and a camera that slowly stops seeing people at its own door.
 
 > **Why the monitoring exists.** Standard health checks pass while these systems are broken.
 > - A failed snapshot is served as HTTP 200 with the last cached JPEG.
@@ -30,7 +30,7 @@ The repository holds the deployable monitors, packages and automations as saniti
 - **Probes the real source, not Home Assistant's camera proxy,** which answers HTTP 200 with a stale cached frame when a camera is dead. All cameras are fetched concurrently every 120 s straight from Scrypted's webhook, each with its status, size, SHA-256 and latency.
 - **Four per-camera tiers.**
   - *Down:* 2 consecutive hard failures.
-  - *Pending:* a first miss. It is never counted as healthy, so a total probe blackout cannot publish "all OK".
+  - *Pending:* a first miss. It is never counted as healthy, so a total probe blackout cannot publish "all OK". A camera already stale or slow stays in that tier through its first miss instead, so one failed probe (an engine plugin updating itself, say) does not restart the 30-minute hold and page the same fault again. A miss on the first run after a gap in the polls or a host reboot is not held: the start-up check pages a standing fault there.
   - *Stale snapshot:* 6 byte-identical frames in a row, which is how a timed-out snapshot served from cache gives itself away. A probe over 9 s that returns a different frame mid-streak (a timeout served from a cache that changed) continues the count instead of restarting it, at most twice per streak and not after the camera was down.
   - *Slow:* 2 consecutive probes over 9 s, a bar set above the 4–7 s contention band of concurrent probing.
 - **Fleet indicators in one cycle.** FLEET-STALE and FLEET-MISS are raised when at least 5 of the 9 cameras repeat their previous frame or fail in a single probe cycle, without waiting for per-camera streaks. They page once that has held for 5 minutes. A tier already raised when Home Assistant starts cannot fire its own trigger, and after every host reboot FLEET-MISS is raised then, because the first probe runs before the Supervisor starts the engine add-on; a start-up check pages any such tier that is still raised after 8 minutes (30 for slow or stale snapshots). A one-cycle FLEET-STALE reading happens about daily; the summary labels it `snapshot timeouts, served cache` or `fast identical frames`.
@@ -67,6 +67,7 @@ The repository holds the deployable monitors, packages and automations as saniti
 
 ### Stream and log forensics: `cam_flap.py`
 - **HKSV recording-failure rate** (recording errors, plus lost clips: clips the hub closed with TIMEOUT that logged no recording error) per camera over up to 6 hours, parsed from the last 60,000 lines of the Scrypted engine journal and a small persisted record of the failures those lines no longer reach. The window is the span that record has observed: 6 hours once full; with no usable record (one written by a `cam_flap.py` older than 2026-12-06 holds no lost-clip verdicts and counts as none), or after a gap in the polls that the 60,000-line slice does not bridge, it restarts at the slice and grows back to 6 hours. A camera is flagged at 2 or more failures per hour with at least 3 failures in the window, which is 12 failures in a full window, and pages once that has held for 20 minutes.
+- **Motion with no recording.** The rate above counts failures of recordings that were made, so a home hub that stops asking for clips reads 0.0. Each motion onset in the engine journal is therefore matched with a recording by the same camera, from 240 s before it (a clip already running) to 60 s after. On the reference fleet 1 of 9,620 onsets went unrecorded in the 39 days before the hub stopped recording every camera, and all 245 in the day after. Three unrecorded motions in a row spanning at least 30 minutes put a camera in `not_recording`. The same test on all cameras together, with at least two of them and no camera beginning a recording since, is a whole-home outage, which the busy cameras show long before each quiet one would. Only recordings clear it: a whole-home outage ends when two cameras have begun recordings again, and a camera whose unrecorded motions fell in it stays *not confirmed* (on, without a page) until it records, so a recovery is not announced before each camera has shown it. A camera that keeps missing is paged by a new run of its own. There is one push per outage, keyed by its start, so a restart repeats only the card and a later outage of the same cameras pushes again.
 - **HAP close-code split.** Error-coded HomeKit closes are split by reason code into hub TIMEOUT, CANCELLED and every other code, and the three always sum to the lumped count. Measured timing showed what each code means:
   - every CANCELLED landed 12.0 s after the clip's last fragment, a normal clip end (16 closes, 2026-10-01..10-03);
   - every TIMEOUT followed a stream that stopped. The 3 of 2026-10-01..10-03 landed 16–17 s after the clip's last fragment. Of the 167 on 2026-10-30..12-04, 163 came 10 s or more after their clip's last fragment (or its start); in the other 4 the clip's data resumed 9–20 ms before the close, after a 16.0–16.6 s gap.
@@ -101,12 +102,12 @@ The repository holds the deployable monitors, packages and automations as saniti
 
 ### Alerting discipline
 - **A second fault pages too.** Tier alerts fire on the edge of a fleet count, so a camera that joined a tier while another was already latched used to move no edge. The health, stream-churn and vision monitors now publish the cameras that joined a tier at least one hold after its episode began, and each newly listed camera is pushed ("Also down: …").
-- **Pushes carry new information.** There are 37 automations with 83 triggers, and 17 of them can push. No re-assert ever pushes; pushes are gated on an onset, a set difference or a freshness stamp. There are three deliberate exceptions:
+- **Pushes carry new information.** There are 39 automations with 88 triggers, and 18 of them can push. No re-assert ever pushes; pushes are gated on an onset, a set difference or a freshness stamp. There are three deliberate exceptions:
   - the fleet-silence alert pages every hour and at boot while the whole fleet stays silent past 9 h;
   - the per-camera dead-man pages again at boot while a broken-camera proof stands;
   - the camera-health and stream-churn alerts and the health, motion, flap and vision dead-men push once per start when a fault already present at the start outlasts its hold, since a fault present when the triggers arm cannot fire them.
-- **An all-clear follows a pushed fault.** Each fault alert that pushes (all but the walk test and the host-down notice, which reports an outage already over) also records its card in `sensor.camera_alert_ledger`, a trigger-based sensor that survives restarts. Every 5 min `camera_all_clear` checks each open card against its own recovery test: the fault's indicator clear for the same hold its recovered automation uses (the fleet-silence card has no hold: it needs a motion-monitor sample at most 35 min old that shows a motion event after its last push), plus evidence where a card can clear without a recovery (partial loss: every flagged camera released by recovery, not gone stale or acknowledged; door coverage: every failing camera saw its door again; motion-dead: the fleet is active; a stalled monitor: every monitor's own heartbeat past both the push and the moment the stall cleared). It then pushes "Cleared: <title>" once, with how long ago the first alert went out. A partial-loss, door-coverage or stalled-monitor card whose indicator has read off for a day without that evidence closes silently; every other card stays open until its recovery test passes. While no door opening has arrived for 24 h the door-coverage indicator reads unavailable, not off, so a door-coverage card open then stays open until openings resume. A fault that never pushed is never recorded. Card dismissals play no part, so neither a person dismissing a card nor a restart can produce an all-clear.
-- **Survives restarts.** Persistent notifications do not survive a Home Assistant restart, so 14 staggered re-asserts and boot triggers restore every open fault card.
+- **An all-clear follows a pushed fault.** Each fault alert that pushes (all but the walk test and the host-down notice, which reports an outage already over) also records its card in `sensor.camera_alert_ledger`, a trigger-based sensor that survives restarts. Every 5 min `camera_all_clear` checks each open card against its own recovery test: the fault's indicator clear for the same hold its recovered automation uses (60 min for not recording, whose card is dismissed at once; the fleet-silence card has no hold: it needs a motion-monitor sample at most 35 min old that shows a motion event after its last push), plus evidence where a card can clear without a recovery (partial loss: every flagged camera released by recovery, not gone stale or acknowledged; door coverage: every failing camera saw its door again; motion-dead: the fleet is active; a stalled monitor: every monitor's own heartbeat past both the push and the moment the stall cleared). It then pushes "Cleared: <title>" once, with how long ago the first alert went out. A partial-loss, door-coverage or stalled-monitor card whose indicator has read off for a day without that evidence closes silently; every other card stays open until its recovery test passes. While no door opening has arrived for 24 h the door-coverage indicator reads unavailable, not off, so a door-coverage card open then stays open until openings resume. A fault that never pushed is never recorded. Card dismissals play no part, so neither a person dismissing a card nor a restart can produce an all-clear.
+- **Survives restarts.** Persistent notifications do not survive a Home Assistant restart, so every fault alert re-asserts its card on a staggered schedule (every 30 minutes to every 6 hours), and most also at boot.
 - **Every monitor has a dead-man.**
   - Each monitor pages when it errors, goes unavailable or stops updating, with freshness tracked through bucketed heartbeats and per-sensor age bars from 45 minutes to 3 hours.
   - A failure already present at start-up still pages: the archive and partial-loss dead-men hold in delayed template binaries, and the health, motion, flap and vision dead-men run a start-up check that waits up to their own hold (30, 65, 60 and 30 minutes).
@@ -114,7 +115,7 @@ The repository holds the deployable monitors, packages and automations as saniti
 
 ### Engineering and supply chain
 - **Contract-checked in CI.**
-  - All 140 published sensor attributes are checked against each package's allowlist in both directions.
+  - All 142 published sensor attributes are checked against each package's allowlist in both directions.
   - Every automation parses, and each one that carries an `id` is checked against its filename.
   - A public-repo hygiene sweep runs generic patterns plus instance patterns loaded from a CI secret, in a job that isolates that secret.
 - **Hardened pipeline.**
@@ -151,7 +152,7 @@ The repository holds the deployable monitors, packages and automations as saniti
    │   cam_logarchive ── engine journal → redacted, pseudonymised 35-day archive       │
    │        │                                                                          │
    │        ▼  sensors + fail-closed template binaries                                 │
-   │   37 automations: gated pushes · cards · re-asserts · dead-men · walk test        │
+   │   39 automations: gated pushes · cards · re-asserts · dead-men · walk test        │
    └──────────────────────────────────────────────────────────────────────────────────┘
 ```
 
