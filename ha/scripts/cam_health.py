@@ -21,13 +21,19 @@ Detects (v3 hardening, after the <cam_3> wedge the old logic missed):
              signal, not as a per-camera hardware verdict. A probe slower than
              SLOW_SECS that returns a DIFFERENT frame mid-streak (a timed-out
              request served a cache that changed since the last probe) carries
-             the streak instead of resetting it; see TIMED-OUT RE-FRAME.
+             the streak instead of resetting it; see TIMED-OUT RE-FRAME. So does
+             a frame identical to an earlier one of the camera's last
+             BODY_RING_N distinct frames (RING REPEAT).
   - slow   : takePicture latency > SLOW_SECS for SLOW_AFTER consecutive probes
              (degraded / near-timeout). NOTE the probe fires all 9 cameras
              concurrently, so a healthy camera can transiently spike to 4-7s from
              contention; SLOW_SECS sits ABOVE that band so only a genuinely-stalled
              source (the wedge ran ~10s / near the 15s timeout) trips it. FREEZE is
              the primary wedge catcher; SLOW is a conservative near-death backstop.
+  A camera in either tier leaves it only after EXIT_FAST_PROBES consecutive
+  probes at or under SLOW_SECS (CONFIRMED EXIT, applied only on consecutive runs
+  of one host boot); a changed frame on a slow probe that the carry rules refuse
+  still ends a freeze.
 
 Emits ONE JSON object to stdout (parsed by the command_line sensor), and leaves
 each good frame in SPOOL_DIR for cam_vision.py (see SHARED FRAMES).
@@ -55,7 +61,8 @@ MIN_BYTES = 2000        # smaller => error placeholder, not a real frame
 DOWN_AFTER = 2          # consecutive hard-fails before 'down'
 FREEZE_PROBES = 5       # identical JPEG for this many consecutive probes => frozen (~10 min);
                         # up to FREEZE_CARRY_MAX of them may be a changed frame on a slow
-                        # probe (see TIMED-OUT RE-FRAME)
+                        # probe (see TIMED-OUT RE-FRAME); a repeat of an earlier frame
+                        # counts too (RING REPEAT)
 SLOW_SECS = 9.0         # >this = degraded/near-timeout. Above the 4-7s concurrent-probe
                         # contention band so healthy cameras aren't false-flagged.
 SLOW_AFTER = 2          # ...for this many consecutive probes (tolerate one-off spikes)
@@ -71,11 +78,19 @@ TIMEOUT = 15
 # that really is producing new frames, only slowly, from being held stale:
 #   - a carry needs a streak in progress (the previous probe repeated its
 #     predecessor), so a slow camera with a new frame on every probe never
-#     carries, and a second change in a row ends the streak;
+#     carries, and a second change in a row ends the streak (a frozen camera's
+#     change CONFIRMED EXIT holds back is skipped by this rule but spends the
+#     budget below);
 #   - at most FREEZE_CARRY_MAX carries per streak. With 2, a camera that shows a
 #     new frame at least once every FREEZE_PROBES probes stays frozen for at most
 #     2 x FREEZE_PROBES probes (20 min) on carries, under the 30-min degraded
 #     hold, so carries alone cannot page it; 3 would allow exactly 30 min.
+#     A frozen camera's change CONFIRMED EXIT holds back spends this budget too
+#     ("hchg" in STATE), so holds and carries together stay under the hold: an
+#     exhaustive search of what such a camera can serve, with no failed probe
+#     and no repeat of an older frame, found it frozen for at most 11 probes,
+#     the exit's one extra probe included (failed probes: see CONFIRMED EXIT). A
+#     slow changed frame these rules refuse still ends a freeze.
 # A third condition keeps the premise true: fewer than DOWN_AFTER misses since
 # the last good probe. A miss keeps the streak, so once a camera has been
 # reported down its streak dates from before the outage and the first new frame
@@ -83,7 +98,7 @@ TIMEOUT = 15
 # tolerance still carries (the camera never left for the down tier).
 # The fleet tier is unchanged: stale_count counts only frames identical to their
 # previous probe. The state keys "carries" and "carried" are written only while
-# non-zero, so a fleet without carries writes the same state as before.
+# non-zero, so a fleet without carries writes no extra keys for them.
 FREEZE_CARRY_MAX = 2
 HOLD_GAP_S = 200     # the scan is 120 s: a later run follows a gap
 BOOT_ID = "/proc/sys/kernel/random/boot_id"   # changes at every host boot
@@ -102,6 +117,83 @@ BOOT_ID = "/proc/sys/kernel/random/boot_id"   # changes at every host boot
 # through the re-armed degraded trigger. fleet_stale
 # is not held: it reads one cycle by design, so a cycle of misses inside a
 # fleet-wide stall still restarts its 5-min hold.
+# CONFIRMED EXIT (2026-12-16). A good probe is no proof of recovery either. When
+# Scrypted's cached picture of a camera is older than its expiry, a failed
+# snapshot is answered with a composed error JPEG whose text names the failure:
+# "Snapshot Timed Out" after the 10 s timeout, or "Snapshot Failed" within a few
+# seconds (1.7-3.2 s in the six episodes below) when the request lands as a
+# live-stream session to the camera ends. From 2026-12-14 to 12-15 an offline
+# camera, stale for days, got the fast "Failed" image six times: a fast changed
+# frame reset the identical-frame streak and scored it healthy, the next probe
+# ("Timed Out" again, changed, slow but the first slow one) scored healthy too,
+# and each 4-min "OK" re-armed the 30-min degraded hold, which paged the
+# standing fault again six times in 27 h. Every one of the six episodes had a
+# slow probe straight after the fast one. A camera whose last good probe left it
+# frozen or slow therefore leaves that tier only after EXIT_FAST_PROBES
+# consecutive probes at or under SLOW_SECS that would each have scored it
+# healthy. Until then it is reported in the tier it held ("held" in STATE). A
+# frozen camera's changed frame keeps the streak's hash, count and carry fields,
+# so a cached frame that follows still continues the streak; a slow camera's
+# changed frame starts its own streak, as without the hold (a kept slow streak's
+# spent carries could refuse a stall that follows and miss its page). TIMED-OUT
+# RE-FRAME's bounds still decide a changed frame on a slow probe, measured
+# against the streak's hash: one the carry rules refuse is new content and ends
+# a freeze as before (a camera slow as well reads OK on it if a fast probe has
+# reset its slow count); one they accept carries, including a slow repeat of a
+# frame the hold kept back (the cache changed and a timeout served it). Each new
+# frame the hold keeps back from a frozen camera spends one change of the same
+# FREEZE_CARRY_MAX budget ("hchg" in STATE), so a frame held back and then
+# carried spends two; an earlier frame served while changes are still held back
+# shows they were an interruption, not new content, and refunds every one of
+# them (counted as "pend" in STATE). The budget is per streak, as before, but a
+# streak can now outlast the one its frames alone would make (a hold keeps it
+# through a changed frame; RING REPEAT continues it over an older frame), so the
+# budget can run out sooner: a slow change that would otherwise have carried is
+# then refused and starts a new streak, so a camera that stalls on it freezes
+# later, and a stall paged without CONFIRMED EXIT and RING REPEAT can go
+# unpaged, or a long one be paged twice. In the slow tier a slow probe keeps the
+# hold, being evidence for that tier. A repeat of the held probe's OWN frame
+# (the newest in the ring) is not a repeat of an earlier frame: a recovering
+# camera may well serve its newest frame twice, so a fast one counts toward the
+# exit, spends nothing, and its own count is kept (OWN STREAK, "own" in STATE),
+# so a camera that goes on serving it freezes on the same probe as before,
+# barring such a refusal. The cost: a real recovery reads OK one probe (2 min)
+# later, so a degraded spell of 14 polls (28 min) can now page. A failed probe
+# during the recovery restarts the count, so one of 12 polls (24 min) can; a
+# slow one can carry a new frame into the freeze, which that frame served again
+# quickly keeps frozen, so one of 8 polls (16 min) can (the shortest spells in a
+# search of every recovery of up to 8 probes with at most one slow or failed
+# probe). The all-clear's 35-min hold is unaffected. The exit is stricter than
+# the entry: a slow camera whose probes alternate over and under SLOW_SECS, or a
+# stale one whose good probes alternate with misses, stays in its tier, being
+# degraded on every other probe. Failed probes are outside the bound under
+# TIMED-OUT RE-FRAME: one while a camera is held is held too and restarts the
+# count, so two after a carried spell can keep a camera that is producing new
+# frames frozen for the 30-min hold. Not covered: a NEW cached picture served
+# fast and repeatedly (as after the camera's entry is reloaded in Home
+# Assistant) cannot be told from a recovered camera until it repeats
+# FREEZE_PROBES times, so it exits on its second probe and freezes again later,
+# as it did before; holding it longer would latch a camera whose frame changes
+# less often than every FREEZE_PROBES probes, with no all-clear.
+# Same gates as HELD ON A MISS (the run after the previous one, same boot) and
+# fewer than DOWN_AFTER misses since the last good probe, and after a miss only
+# a held one ("held" written by HELD ON A MISS): after a gap the start-up check
+# owns a standing fault, a miss after a gap let the tier lapse, and a camera
+# reported down left the degraded tier already.
+EXIT_FAST_PROBES = 2
+# RING REPEAT (2026-12-16). A frame byte-identical to any EARLIER one of the
+# camera's last BODY_RING_N distinct frames continues the streak as if it
+# repeated the previous probe (cam_vision.py's body ring, for the same reason: a
+# cache that serves two or more images by turns looks new against the previous
+# probe alone). In the episodes above the "Failed" image repeated byte for byte,
+# so this alone stops every repeat after the first. A real sensor never repeats
+# an older JPEG. The ring keeps each frame's sha256, most recently seen last
+# (about 0.55 KB of STATE per camera), and a repeat moves to the end. A streak
+# it lengthens has the same FREEZE_CARRY_MAX carries, so it can run out of them
+# sooner (see CONFIRMED EXIT). stale_count, and so the fleet tier, still counts
+# only frames identical to their previous probe: the newest ring entry, which is
+# the previous probe's own frame even while a held streak keeps an older hash.
+BODY_RING_N = 8
 # FLEET-STALE LABEL (2026-12-01). The fleet-stale summary names which of the two
 # measured signatures the cycle matches. Over 9.6 days (2026-11-21 to 12-01) there
 # were 9 single-cycle readings, none longer than one probe: 4 had all 9 frames
@@ -154,6 +246,40 @@ FLEET_MISS_MIN = 5      # majority of cams failing THIS cycle => fleet-level out
 # added to a _late list. The holds match the automation's `for:` holds.
 DOWN_HOLD_S = 480
 DEGRADED_HOLD_S = 1800
+
+
+def load_ring(prev):
+    """The camera's last BODY_RING_N distinct frame hashes, most recently seen
+    last; malformed entries are dropped."""
+    raw = prev.get("ring")
+    ring = []
+    for h in raw if isinstance(raw, list) else []:
+        if isinstance(h, str) and h:
+            if h in ring:
+                ring.remove(h)
+            ring.append(h)
+    return ring[-BODY_RING_N:]
+
+
+def count(prev, key):
+    """A counter of the camera's STATE written by this version; 0 if absent or
+    malformed."""
+    v = prev.get(key, 0)
+    return v if isinstance(v, int) and v > 0 else 0
+
+
+def prev_tier(prev):
+    """The degraded tier the camera's previous probe left it in, if any. A camera
+    held by CONFIRMED EXIT or by HELD ON A MISS keeps its tier in "held"; after a
+    miss only that counts, since a miss that was not held let the tier lapse."""
+    held = prev.get("held") if prev.get("held") in ("frozen", "slow") else None
+    if prev.get("fails", 0):
+        return held
+    if prev.get("same", 0) >= FREEZE_PROBES:
+        return "frozen"
+    if prev.get("slowc", 0) >= SLOW_AFTER:
+        return "slow"
+    return held
 
 
 def tier_late(st, key, members, now, hold):
@@ -233,33 +359,87 @@ def main():
     for name, code, nbytes, h, latency in results:
         prev = st.get(name, {})
         if code == 200 and nbytes >= MIN_BYTES and h:
-            # success: track the freeze streak (same hash, or a carried slow
-            # re-frame) + slow streak
+            # success: track the freeze streak (same hash, a repeat of an earlier
+            # frame, or a carried slow re-frame) + slow streak
             identical = h == prev.get("hash")
-            carries = prev.get("carries", 0)
+            ring = load_ring(prev)
+            # the previous probe's own frame; not "hash" while a held streak keeps its hash
+            last = ring[-1] if ring else prev.get("hash")
+            # RING REPEAT: an earlier frame of this camera, served again
+            rep = not identical and h in ring and h != last
+            carries, reps = prev.get("carries", 0), count(prev, "reps")
+            hchg = count(prev, "hchg")      # changes CONFIRMED EXIT held in this streak
             # TIMED-OUT RE-FRAME: a changed frame on a slow probe mid-streak
-            carry = (not identical and latency > SLOW_SECS and prev.get("same", 0) > 0
-                     and not prev.get("carried") and carries < FREEZE_CARRY_MAX
+            carry = (not identical and not rep and latency > SLOW_SECS and prev.get("same", 0) > 0
+                     and not prev.get("carried") and carries + hchg < FREEZE_CARRY_MAX
                      and prev.get("fails", 0) < DOWN_AFTER)
-            if identical or carry:
+            cont = identical or rep or carry
+            if cont:
                 same = prev.get("same", 0) + 1
                 carries += carry
+                reps += rep
+                if (identical or rep) and last != prev.get("hash"):
+                    # an earlier frame while changes are held back: they were an interruption,
+                    # not new content, so none of them spends anything ("pend"; at least one,
+                    # for STATE written before "pend" existed)
+                    hchg = max(0, hchg - max(1, count(prev, "pend")))
             else:
-                same, carries = 0, 0
-            if identical:
+                # OWN STREAK: the held probe's own frame again continues the streak it
+                # would have had unheld ("own", kept while the streak's hash is held)
+                same, carries, reps, hchg = (count(prev, "own") + 1 if h == last else 0), 0, 0, 0
+            if h == last:
                 stale_now += 1
                 stale_lat.append(latency)
             slowc = prev.get("slowc", 0) + 1 if latency > SLOW_SECS else 0
-            st[name] = {"hash": h, "same": same, "fails": 0, "slowc": slowc}
+            if h in ring:
+                ring.remove(h)
+            ring = (ring + [h])[-BODY_RING_N:]
+            # CONFIRMED EXIT: a camera leaving a degraded tier needs EXIT_FAST_PROBES
+            # fast probes in a row that would each have scored it healthy
+            was = prev_tier(prev) if recent and prev.get("fails", 0) < DOWN_AFTER else None
+            fastn = count(prev, "fastn") + 1 if latency <= SLOW_SECS else 0
+            # a changed frame on a slow probe that did not carry is new content: no freeze
+            reframed = not cont and latency > SLOW_SECS
+            hold = (was is not None and same < FREEZE_PROBES and slowc < SLOW_AFTER
+                    and fastn < EXIT_FAST_PROBES and not (was == "frozen" and reframed))
+            own = pend = 0
+            if hold and not cont and was == "frozen":
+                # the changed frame does not end a frozen camera's streak while the exit is
+                # unconfirmed (a slow camera's changed frame starts its own streak, as unheld)
+                own = same
+                hchg = count(prev, "hchg") + (h != last)   # a new frame spends the budget
+                pend = count(prev, "pend") + (h != last)   # held back since the streak's frame
+                h, same = prev.get("hash"), prev.get("same", 0)
+                carries, reps = prev.get("carries", 0), count(prev, "reps")
+                carry = bool(prev.get("carried"))
+            st[name] = {"hash": h, "same": same, "fails": 0, "slowc": slowc, "ring": ring}
             if carries:
                 st[name]["carries"] = carries
             if carry:
                 st[name]["carried"] = True
-            if same >= FREEZE_PROBES:
+            if reps:
+                st[name]["reps"] = reps
+            if own:
+                st[name]["own"] = own
+            if pend:
+                st[name]["pend"] = pend
+            if hchg:
+                st[name]["hchg"] = hchg
+            if hold:
+                st[name]["held"] = was
+                if fastn:
+                    st[name]["fastn"] = fastn
+                (frozen if was == "frozen" else slow).append(name)
+                label = "stale snapshot" if was == "frozen" else "slow"
+                detail[name] = (f"{label} (held: fast probe {fastn} of {EXIT_FAST_PROBES} to clear,"
+                                f" {int(latency * 1000)}ms)" if fastn
+                                else f"{label} (held: probe over {SLOW_SECS:g}s, {latency:.1f}s)")
+            elif same >= FREEZE_PROBES:
                 frozen.append(name)
-                detail[name] = (f"stale snapshot ({same + 1} identical frames - cached)" if not carries
-                                else f"stale snapshot ({same + 1} frames - cached, {carries} changed"
-                                     f" on a probe over {SLOW_SECS:g}s)")
+                why = ([f"{carries} changed on a probe over {SLOW_SECS:g}s"] if carries else []) + (
+                    [f"{reps} repeating an earlier frame"] if reps else [])
+                detail[name] = (f"stale snapshot ({same + 1} identical frames - cached)" if not why
+                                else f"stale snapshot ({same + 1} frames - cached, {', '.join(why)})")
             elif slowc >= SLOW_AFTER:
                 slow.append(name)
                 detail[name] = f"slow ({latency:.1f}s x{slowc})"
@@ -271,11 +451,14 @@ def main():
             miss_now += 1
             fails = prev.get("fails", 0) + 1
             # HELD ON A MISS: the tier the last good probe left it in, if any
-            held = recent and fails < DOWN_AFTER and (
-                "frozen" if prev.get("same", 0) >= FREEZE_PROBES
-                else "slow" if prev.get("slowc", 0) >= SLOW_AFTER else None)
+            held = (prev_tier(prev) if recent and fails < DOWN_AFTER else None)
             st[name] = {**prev, "fails": fails,
                         "slowc": prev.get("slowc", 0) if held else 0}
+            st[name].pop("fastn", None)          # CONFIRMED EXIT counts fast probes IN A ROW
+            if held:
+                st[name]["held"] = held          # the next good probe resumes from it
+            else:
+                st[name].pop("held", None)
             reason = f"down({code or 'timeout'})" if code != 200 else f"tiny({nbytes}b)"
             if fails >= DOWN_AFTER:
                 down.append(name)

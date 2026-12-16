@@ -189,15 +189,18 @@ before deploying (grep for `<` to find them).
 
 ## What each automation does
 
-- `camera_health_alert` — pages on a **sustained** fault only, four tiers:
+- `camera_health_alert` — pages on a **sustained** fault, four tiers:
   camera down 8 min (fast); degraded (frozen/slow) 30 min — transient stream
-  blips self-heal in under ~22 min and paging on them is pure noise;
+  blips self-heal in under ~22 min and paging on them is pure noise (since
+  2026-12-16 the exit rule below can stretch a shorter spell to the 30-min hold:
+  one as short as 16 min when its recovery has at most one slow or failed probe,
+  and each further slow or failed probe can let a shorter one through);
   fleet-stale 5 min (fastest, with fleet-miss) — five or more of the nine
   cameras (`FLEET_STALE_MIN`) returning a frame byte-identical to their own
-  previous probe in one cycle, held 5 min, means a fleet-level
-  snapshot-pipeline wedge; and fleet-miss 5 min — five or more of the nine
-  probes failing the same cycle (`FLEET_MISS_MIN`), which is the
-  snapshot path being down rather than any camera being down.
+  previous probe in one cycle, held 5 min, means a fleet-level snapshot-pipeline
+  wedge; and fleet-miss 5 min — five or more of the nine probes failing the same
+  cycle (`FLEET_MISS_MIN`), which is the snapshot path being down rather than
+  any camera being down.
   A single fleet-stale cycle happens about daily (9 in 9.6 days,
   2026-11-21..12-01, none longer than one probe): either Scrypted's 10 s
   snapshot timeout serving its cache to every camera (summary:
@@ -254,7 +257,29 @@ before deploying (grep for `<` to find them).
   last good probe. So a camera that re-frames slowly is reported slow, not
   stale; one that shows a new frame at least once every `FREEZE_PROBES` probes
   cannot hold the frozen tier for 30 min on carries alone; and the first new
-  frame after an outage is not counted as a cached one.
+  frame after an outage is not counted as a cached one. Since 2026-12-16 a
+  changed frame does not end a fault on its own either: a frame identical to
+  an earlier one of the camera's last `BODY_RING_N` = 8 distinct frames
+  continues the streak (RING REPEAT), and a frozen or slow camera leaves its
+  tier only after `EXIT_FAST_PROBES` = 2 consecutive probes at or under
+  `SLOW_SECS` (CONFIRMED EXIT, applied only on consecutive runs of one host
+  boot). A stale camera's new frame held back that way spends one of the
+  `FREEZE_CARRY_MAX` changes (the rule on two changes in a row skips it) unless
+  an earlier frame is served while it is still held back, and a changed frame on
+  a slow probe that the carry rules refuse still ends a freeze, so the bound
+  above stands for a camera with no failed probe and no repeat of an older
+  frame: an exhaustive search of what such a camera can serve found it frozen
+  for at most 11 probes (22 min), the exit's one extra probe included. A failed
+  probe while a camera is held is held too and restarts the exit's count, so two
+  of them after a carried spell can reach the 30-min hold. The cost: a recovery
+  reads OK one probe (2 min) later, so a degraded spell of 14 polls (28 min) can
+  page, one of 12 (24 min) with a failed probe during the recovery, and one of 8
+  (16 min) when a slow probe during it carries a new frame into the freeze (the
+  shortest found with at most one slow or failed probe in the recovery; each
+  further slow or failed probe can let a shorter one page). A streak kept
+  through held-back frames, or lengthened by repeats of older frames, also runs
+  out of its two changes sooner, so a stall can go unpaged, or a long one be
+  paged twice.
 - `camera_health_monitor_down` / `_recovered` — dead-man for the watchdog
   ITSELF. The alert's template triggers read `state_attr(...)|int(0)` (down,
   degraded) or `state_attr(...) == true` (fleet-stale, fleet-miss), so a dead

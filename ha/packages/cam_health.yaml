@@ -6,6 +6,10 @@
 # mid-streak continues the count, at most twice per streak and not after the camera
 # was down - a timeout served from a cache that changed) + slow-snapshot flag — catches a wedged camera that returns a
 # stale-but-valid 200 JPEG (the <cam_3> failure the old logic missed).
+# Since 2026-12-16 a frame repeating an earlier one of the camera's last 8 distinct
+# frames also continues the count, and a frozen or slow camera leaves its tier only
+# after 2 consecutive probes <= SLOW_SECS (a quick error picture is not a recovery;
+# a changed frame on a slow probe that the carry rules refuse still ends a freeze).
 # v4: fleet-stale fast indicator — a MAJORITY (>=5) of cameras byte-identical to their previous
 # probe in one cycle; alerted after 5 min sustained (~3 cycles). A single-cycle reading is
 # NOT rare: 9 in 9.6 days (2026-11-21..12-01), none longer than one probe. Signature A (4):
